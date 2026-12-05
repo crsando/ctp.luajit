@@ -7,7 +7,7 @@ local service = require "service"
 local rules = require "tick_rules"
 
 local config = service.config or {}
-local QUESTDB_CONF = config.questdb_conf or "http::addr=192.168.5.13:9000;"
+local QUESTDB_CONF = config.questdb_conf or "http::addr=192.168.5.18:9000;"
 local TICK_TABLE = config.tick_table or "ctp_tick"
 local DAILY_TABLE = config.daily_table or "ctp_daily"
 local BATCH_SIZE = config.batch_size or 1000

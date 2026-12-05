@@ -178,7 +178,7 @@ WHERE t.last_price >= d.upper_limit_price;
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `questdb_conf` | `http::addr=192.168.5.13:9000;` | questdb 连接字符串 |
+| `questdb_conf` | `http::addr=192.168.5.18:9000;` | questdb 连接字符串 |
 | `tick_table` / `daily_table` | `ctp_tick` / `ctp_daily` | 目标表 |
 | `batch_size` | `1000` | buffer 达到多少行立即 flush |
 | `flush_interval_ms` | `1000` | 定时 flush 间隔；buffer 为空时不发请求 |
@@ -186,7 +186,7 @@ WHERE t.last_price >= d.upper_limit_price;
 
 ## 上线
 
-1. 在 QuestDB 执行 `ctp_tables.sql`（2026-11-02 已在 192.168.5.13 建好，空表）；
+1. 在 QuestDB 执行 `ctp_tables.sql`（2026-11-02 建好，2026-12-05 迁到 192.168.5.18，空表）；
 2. 部署新的 `ctp.luajit`（collector 模板新增了 `trading_day`），重启 watcher；
 3. 第一批数据进来后检查时间：
 
