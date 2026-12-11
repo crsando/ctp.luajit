@@ -32,15 +32,22 @@ local function check(ok, label)
     results[#results + 1] = string.format("%s  %s", ok and "PASS" or "FAIL", label)
 end
 
-function root.boot(profile)
+function root.boot(profile, flag)
     profile = profile or "hy-sim"
     local server = accounts.trader and accounts.trader[profile]
     if not server then
         service.log.error("no trader profile %s in ~/.ctp.luajit/accounts.lua", profile)
         return service.quit()
     end
+    server = copy(server)
+    if flag == "--eval" then
+        server.production = false
+    elseif flag == "--prod" then
+        server.production = true
+    end
 
-    print(string.format("== 1. %s (%s)", profile, server.front_addr))
+    print(string.format("== 1. %s (%s, %s)", profile, server.front_addr,
+        server.production == false and "eval" or "production"))
     service.spawn { name = "trader", source = SOURCE, config = { server = server } }
 
     local acct, err = service.call("trader", "query_account")

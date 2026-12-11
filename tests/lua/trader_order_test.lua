@@ -320,6 +320,22 @@ do
     local rows = wait()
     t.eq(type(rows) == "table" and #rows, 2, "query_order returns all orders")
     t.eq(rows[2].InstrumentID, "au2612", "query_order second row")
+
+    -- S.query_depth_market_data matches InstrumentID exactly even when options precede it
+    local next_q = 510
+    S._trader.req = function () next_q = next_q + 1; return next_q end
+    local wait_md = spawn(S.query_depth_market_data, "rb2701")
+    -- Wait for the 1s query pacing timer
+    local deadline = uv.now() + 2000
+    while next_q == 510 and uv.now() < deadline do uv.run("once"); uv.update_time() end
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspQryDepthMarketData", req_id = 511, is_last = false,
+        field = { InstrumentID = "rb2701C5200", LastPrice = 10 } }
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspQryDepthMarketData", req_id = 511, is_last = true,
+        field = { InstrumentID = "rb2701", LastPrice = 5195 } }
+    service.on_idle()
+    local md = wait_md()
+    t.eq(md and md.InstrumentID, "rb2701", "query_depth_market_data skips prefix-matched option")
+    t.eq(md and md.LastPrice, 5195, "query_depth_market_data exact price")
 end
 
 -- place / nuke: queries replaced, order:trade recorded and answered by

@@ -258,6 +258,14 @@ end
 local Collector = {}
 Collector.__index = Collector
 
+local function check_production(value, label)
+    if value == nil then return true end
+    if type(value) ~= "boolean" then
+        error(string.format("%s: production must be a boolean, got %s", label, type(value)), 3)
+    end
+    return value
+end
+
 function M.new_collector(server)
     assert(server, "new_collector: server config required")
 
@@ -266,6 +274,7 @@ function M.new_collector(server)
         check_front_addr(md, server.front_addr, "new_collector"),
         check_string(md, "broker", server.broker, "new_collector"),
         check_string(md, "user", server.user, "new_collector"))
+    md.production_mode = check_production(server.production, "new_collector")
 
     return setmetatable({ md = md }, Collector)
 end
@@ -354,6 +363,7 @@ function M.new_trader(server)
         check_string(trader, "app_id", server.app_id or "", "new_trader"),
         check_string(trader, "auth_code", server.auth_code or "", "new_trader")
     )
+    trader.production_mode = check_production(server.production, "new_trader")
     return setmetatable({
         trader = trader,
         -- filled into every request whose struct has these fields

@@ -22,6 +22,38 @@ extern "C" {
 #include "log.h"
 #include "ctp_stdio.h"
 #include "ctpc.h"
+}
+
+// CTP 6.7.13+ merges production and evaluation APIs into one binary, selected
+// by the trailing bIsProductionMode argument. Older headers (6.7.10) do not
+// take that argument; detect at compile time so both still build.
+template <typename Api>
+static auto create_md_api(const char * flow, bool production, int)
+    -> decltype(Api::CreateFtdcMdApi(flow, false, false, production)) {
+    return Api::CreateFtdcMdApi(flow, false, false, production);
+}
+
+template <typename Api>
+static CThostFtdcMdApi * create_md_api(const char * flow, bool production, long) {
+    if (!production)
+        log_warn("ctp_md_start | evaluation mode requires CTP 6.7.13+; ignoring");
+    return Api::CreateFtdcMdApi(flow);
+}
+
+template <typename Api>
+static auto create_trader_api(const char * flow, bool production, int)
+    -> decltype(Api::CreateFtdcTraderApi(flow, production)) {
+    return Api::CreateFtdcTraderApi(flow, production);
+}
+
+template <typename Api>
+static CThostFtdcTraderApi * create_trader_api(const char * flow, bool production, long) {
+    if (!production)
+        log_warn("ctp_trader_start | evaluation mode requires CTP 6.7.13+; ignoring");
+    return Api::CreateFtdcTraderApi(flow);
+}
+
+extern "C" {
 
 /*
  * CTP flow files (*.con) go to <base>/<root>/<broker>/<user>/.
@@ -129,10 +161,11 @@ int ctp_md_start(ctp_md_t * md) {
         return 0;
     }
 
-    log_debug("ctp_md_start | init Spi/Api | flow path %s", flow);
+    log_debug("ctp_md_start | init Spi/Api | flow path %s | mode %s",
+        flow, md->production_mode ? "production" : "eval");
 
 	ctp_stdio_init();
-	CThostFtdcMdApi * pMdUserApi = CThostFtdcMdApi::CreateFtdcMdApi(flow);   // 创建行情实例
+	CThostFtdcMdApi * pMdUserApi = create_md_api<CThostFtdcMdApi>(flow, md->production_mode, 0);   // 创建行情实例
 	if (pMdUserApi == NULL) {
 		log_error("ctp_md_start | CreateFtdcMdApi failed");
 		return 0;
@@ -194,6 +227,7 @@ ctp_md_t * ctp_md_init(ctp_md_t * md, const char front_addr[], const char broker
     md->_spi = NULL;
 
 	md->state = CTPC_MD_DISCONNECTED;
+	md->production_mode = true;
 
 	return md;
 }
@@ -235,6 +269,7 @@ ctp_trader_t * ctp_trader_init(
     strcpy(trader->password, password);
     strcpy(trader->app_id, app_id);
     strcpy(trader->auth_code, auth_code);
+    trader->production_mode = true;
 
 	return trader;
 }
@@ -256,10 +291,11 @@ int ctp_trader_start(ctp_trader_t * trader) {
         log_error("ctp_trader_start | flow path not ready, abort");
         return 0;
     }
-    log_debug("ctp_trader_start | flow path %s", flow);
+    log_debug("ctp_trader_start | flow path %s | mode %s",
+        flow, trader->production_mode ? "production" : "eval");
 
     ctp_stdio_init();
-    CThostFtdcTraderApi * pTradeUserApi = CThostFtdcTraderApi::CreateFtdcTraderApi(flow); // 创建交易实例
+    CThostFtdcTraderApi * pTradeUserApi = create_trader_api<CThostFtdcTraderApi>(flow, trader->production_mode, 0); // 创建交易实例
     if (pTradeUserApi == NULL) {
         log_error("ctp_trader_start | CreateFtdcTraderApi failed");
         return 0;

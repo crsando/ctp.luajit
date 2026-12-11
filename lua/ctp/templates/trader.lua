@@ -538,21 +538,30 @@ function S.query_instrument(symbol)
 
     rst = info
 
-    if symbol == "" then 
+    if symbol == "" then
         return rst
-    else 
-        return (rst and rst[1] or {})
+    else
+        for _, entry in ipairs(rst) do
+            if entry.InstrumentID == symbol then
+                return entry
+            end
+        end
+        return {}
     end
 end
 
 -- 柜台的行情快照（盘口、涨跌停价），用于给报单定价；查不到时返回 nil, err
+-- 部分柜台对 InstrumentID 做前缀匹配（会把同前缀期权一起返回），必须按合约名精确匹配
 function S.query_depth_market_data(symbol)
     local err, rst = query:request("QryDepthMarketData", { InstrumentID = symbol })
-    if rst and rst[1] then
-        return rst[1]
-    else
-        return nil, (err and err ~= 0) and err or "no market data"
+    if rst then
+        for _, entry in ipairs(rst) do
+            if entry.InstrumentID == symbol then
+                return entry
+            end
+        end
     end
+    return nil, (err and err ~= 0) and err or "no market data"
 end
 
 -- 当日成交（CTP 只返回当前交易日的成交），可选按合约过滤；没有成交时返回空表

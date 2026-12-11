@@ -88,6 +88,16 @@ do
     local server = { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "secret" }
     local trader = ctp.new_trader(server)
     t.eq(ffi.string(trader.trader.app_id), "", "app_id defaults to empty")
+    t.eq(trader.trader.production_mode, true, "trader defaults to production mode")
+    local eval_trader = ctp.new_trader { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p", production = false }
+    t.eq(eval_trader.trader.production_mode, false, "trader production=false selects eval mode")
+    local eval_md = ctp.new_collector { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", production = false }
+    t.eq(eval_md.md.production_mode, false, "collector production=false selects eval mode")
+    local default_md = ctp.new_collector { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001" }
+    t.eq(default_md.md.production_mode, true, "collector defaults to production mode")
+    t.raises(function ()
+        ctp.new_trader { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p", production = "false" }
+    end, "production must be a boolean", "non-boolean production refused")
 
     t.raises(function () ctp.new_trader { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001" } end,
         "password must be a string", "missing password")
