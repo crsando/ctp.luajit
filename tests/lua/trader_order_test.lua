@@ -1,6 +1,7 @@
--- Offline tests of the order path in lua/ctp/templates/trader.lua (trade, place,
--- nuke, config.query_only), with service and service.scheduler replaced by
--- stubs and trader:order_insert / order_cancel recorded instead of sent.
+-- Offline tests of the order path in lua/ctp/templates/trader.lua (trade,
+-- cancel, orders, place, nuke, query_order, config.query_only), with service
+-- and service.scheduler replaced by stubs and trader:order_insert /
+-- order_cancel recorded instead of sent.
 -- Run from the repository root: make test-lua.
 package.path = "lua/?.lua;lua/?/init.lua;tests/lua/?.lua;" .. package.path
 
@@ -9,8 +10,7 @@ local uv = require "luv"
 local ctp = require "ctp"
 
 local noop = function () end
-local timers = {} -- callbacks given to service.set_timeout, in order
-local timer_ms = {} -- and their delays
+local timers = {} -- timer objects created by service.set_timeout, in order
 local calls = {}  -- service.call(self, ...) made by the template
 
 package.loaded["service.scheduler"] = { at = noop }
@@ -24,9 +24,18 @@ local service = {
     resume_session = function (co, ...) assert(coroutine.resume(co, ...)) end,
     yield_session = coroutine.yield,
     set_timeout = function (ms, cb)
-        timers[#timers + 1] = cb
-        timer_ms[#timers] = ms
-        return { stop = noop, close = noop }
+        local timer = { ms = ms, cb = cb, active = true, closed = false }
+        function timer:stop() self.active = false end
+        function timer:close() self.closed = true end
+        function timer:fire()
+            if self.active then
+                self.active = false
+                self.closed = true
+                self.cb()
+            end
+        end
+        timers[#timers + 1] = timer
+        return timer
     end,
 }
 package.loaded["service"] = service
@@ -45,15 +54,23 @@ local function load_trader(extra)
     -- does when the request cannot be sent
     local rec = { inserts = {}, cancels = {}, inbox = {} }
     local ref = 0
+    local next_req = 100
     trader.order_insert = function (self, symbol, price, volume, flag)
         rec.inserts[#rec.inserts + 1] = { symbol = symbol, price = price, volume = volume, flag = flag }
         if rec.fail then return nil, rec.fail end
         ref = ref + 1
-        return { BrokerID = "9999", InvestorID = "000001", FrontID = 1, SessionID = 2,
-                 OrderRef = string.format("%012d", ref) }
+        next_req = next_req + 1
+        return {
+            BrokerID = "9999", InvestorID = "000001", FrontID = 1, SessionID = 2,
+            OrderRef = string.format("%012d", ref), RequestID = next_req,
+        }
     end
-    trader.order_cancel = function (self, o) rec.cancels[#rec.cancels + 1] = o end
-    trader.session_info = function () return { BrokerID = "9999", InvestorID = "000001", FrontID = 1, SessionID = 2 } end
+    trader.order_cancel = function (self, o)
+        rec.cancels[#rec.cancels + 1] = o
+        next_req = next_req + 1
+        return next_req
+    end
+    trader.stop = function (self) return self end
     trader.recv = function () return table.remove(rec.inbox, 1) end
     return S, rec
 end
@@ -71,24 +88,33 @@ end
 
 -- order fields as CTP reports them for the n-th order of a fresh template
 local function order_field(n, extra)
-    local f = { BrokerID = "9999", InvestorID = "000001", FrontID = 1, SessionID = 2,
-                OrderRef = string.format("%012d", n), ExchangeID = "SHFE", OrderSysID = "  " .. n }
+    local f = {
+        BrokerID = "9999", InvestorID = "000001", FrontID = 1, SessionID = 2,
+        OrderRef = string.format("%012d", n), ExchangeID = "SHFE", OrderSysID = "  " .. n,
+        InstrumentID = "rb2601", VolumeTotalOriginal = 1,
+    }
     for k, v in pairs(extra or {}) do f[k] = v end
     return f
 end
 
--- 1. query_only: trade and nuke refuse without sending or querying anything
+local BUY = ctp.THOST_FTDC_D_Buy
+
+-- 1. query_only: trade, cancel, place and nuke refuse without sending anything
 do
     local S, rec = load_trader { query_only = true }
     calls = {}
     service.call = function (id, ...) calls[#calls + 1] = { ... } end
 
     -- run as sessions: without the guard trade would suspend instead of failing
-    local msg, entry = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OFEN_Open)()
+    local msg, entry = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)()
     t.eq(msg, "query only", "query_only: trade refused")
     t.eq(entry, nil, "query_only: trade no entry")
     msg = spawn(S.trade, { symbol = "rb2601", price = 0, volume = -1 })()
     t.eq(msg, "query only", "query_only: trade(table) refused")
+
+    local cok, cerr = S.cancel("1:2:1")
+    t.eq(cok, nil, "query_only: cancel refused")
+    t.eq(cerr, "query only", "query_only: cancel error")
 
     local ok, err = spawn(S.nuke)()
     t.eq(ok, nil, "query_only: nuke refused")
@@ -102,95 +128,198 @@ end
 -- 2. query_only must be exactly true; a truthy string does not switch it on
 do
     local S, rec = load_trader { query_only = "yes" }
-    spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OFEN_Open)
+    spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)
     t.eq(#rec.inserts, 1, "query_only='yes' still trades")
 end
 
--- 3. default: a limit order is inserted, then completes on OnRtnTrade
+-- 3. OnRtnOrder(AllTraded) before OnRtnTrade finishes once; late trade still recorded (#8)
 do
     local S, rec = load_trader()
-    local wait, co = spawn(S.trade, "rb2601", 3500, 2, ctp.THOST_FTDC_OFEN_Open)
+    timers = {}
+    local wait, co = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 2,
+        flag = ctp.THOST_FTDC_OF_Open, timeout = 1000 })
     t.eq(#rec.inserts, 1, "default: order inserted")
     t.eq(rec.inserts[1].symbol, "rb2601", "insert symbol")
     t.eq(rec.inserts[1].price, 3500, "insert price")
     t.eq(rec.inserts[1].volume, 2, "insert volume")
     t.eq(coroutine.status(co), "suspended", "trade waits for the fill")
+    t.eq(timers[1].active, true, "timeout armed")
 
     rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
-        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded }) }
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded, VolumeTotalOriginal = 2, VolumeTraded = 2 }) }
     service.on_idle()
-    t.eq(coroutine.status(co), "suspended", "OnRtnOrder alone does not finish")
+    local state, o = wait()
+    t.eq(state, "filled", "OnRtnOrder(AllTraded) finishes as filled")
+    t.eq(o and o.symbol, "rb2601", "order carries symbol")
+    t.eq(o and o.volume_traded, 2, "order carries volume_traded")
+    t.eq(timers[1].active, false, "timeout timer stopped on fill (#10)")
+    t.eq(timers[1].closed, true, "timeout timer closed on fill (#10)")
 
-    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnTrade", field = { ExchangeID = "SHFE", OrderSysID = "  1" } }
+    -- Late OnRtnTrade arrives after AllTraded: recorded without double-resuming coroutine
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnTrade",
+        field = { ExchangeID = "SHFE", OrderSysID = "  1", TradeID = "T1", Direction = BUY, Volume = 2 } }
     service.on_idle()
-    local msg, entry = wait()
-    t.eq(msg, "complete", "trade complete")
-    t.eq(entry and entry._symbol, "rb2601", "entry carries the order")
+    t.eq(#o.trades, 1, "late trade recorded")
+    t.eq(#rec.cancels, 0, "no zombie cancel sent")
 end
 
--- 4. defaults: price 0 (market) and open flag
+-- 3b. OnRtnTrade reaches full volume BEFORE OnRtnOrder(AllTraded); duplicate replay ignored (#8, P4)
+do
+    local S, rec = load_trader()
+    local wait = spawn(S.trade, "rb2601", 3500, 2, ctp.THOST_FTDC_OF_Open)
+
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_NoTradeQueueing, VolumeTotalOriginal = 2 }) }
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnTrade",
+        field = { ExchangeID = "SHFE", OrderSysID = "  1", TradeID = "T10", Direction = BUY, Volume = 1 } }
+    -- Duplicate replay of T10 must not push volume to 2
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnTrade",
+        field = { ExchangeID = "SHFE", OrderSysID = "  1", TradeID = "T10", Direction = BUY, Volume = 1 } }
+    service.on_idle()
+    local o = S.order("1:2:1")
+    t.eq(o.terminal, false, "duplicate trade did not finish order")
+    t.eq(o.volume_traded, 1, "volume_traded is 1")
+
+    -- Second distinct trade completes the order before OnRtnOrder(AllTraded)
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnTrade",
+        field = { ExchangeID = "SHFE", OrderSysID = "  1", TradeID = "T11", Direction = BUY, Volume = 1 } }
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded, VolumeTotalOriginal = 2, VolumeTraded = 2 }) }
+    service.on_idle()
+    local state, done_o = wait()
+    t.eq(state, "filled", "filled by trades before AllTraded")
+    t.eq(#done_o.trades, 2, "two distinct trades recorded")
+end
+
+-- 4. defaults: price 0 (market) and THOST_FTDC_OF_Open flag
 do
     local S, rec = load_trader()
     spawn(S.trade, { symbol = "rb2601", volume = -1 })
     t.eq(rec.inserts[1].price, 0, "default price is 0 (market)")
-    t.eq(rec.inserts[1].flag, ctp.THOST_FTDC_OFEN_Open, "default flag is open")
+    t.eq(rec.inserts[1].flag, ctp.THOST_FTDC_OF_Open, "default flag is OF_Open")
 end
 
--- 5. a rejected insert finishes with the CTP error id
+-- 5. Counter rejection (OnRspOrderInsert + duplicate OnErrRtnOrderInsert) and exchange rejection (P9, P13)
 do
     local S, rec = load_trader()
-    local wait = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OFEN_Open)
-    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspOrderInsert",
-        field = { OrderRef = string.format("%012d", 1) }, rsp_info = { ErrorID = 31, ErrorMsg = "" } }
+    timers = {}
+    local wait = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 500 })
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspOrderInsert", req_id = 101,
+        field = { OrderRef = string.format("%012d", 1), InstrumentID = "rb2601" },
+        rsp_info = { ErrorID = 31, ErrorMsg = "资金不足" } }
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnErrRtnOrderInsert", req_id = -1,
+        field = { OrderRef = string.format("%012d", 1), InstrumentID = "rb2601" },
+        rsp_info = { ErrorID = 31, ErrorMsg = "资金不足" } }
     service.on_idle()
-    t.eq(wait(), "invalid: (31)", "insert rejected")
+    local state, o = wait()
+    t.eq(state, "rejected", "insert rejected once")
+    t.eq(o.error_id, 31, "error_id preserved")
+    t.eq(o.reason, "31 资金不足", "reason preserved")
+    t.eq(timers[1].active, false, "timeout timer cancelled on reject")
+
+    -- Exchange rejection (OST_Canceled + OSS_InsertRejected)
+    local wait2 = spawn(S.trade, "rb2601", 99999, 1, ctp.THOST_FTDC_OF_Open)
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
+        field = order_field(2, {
+            OrderSysID = "",
+            OrderStatus = ctp.THOST_FTDC_OST_Canceled,
+            OrderSubmitStatus = ctp.THOST_FTDC_OSS_InsertRejected,
+            StatusMsg = "价格超出涨跌停板",
+        }) }
+    service.on_idle()
+    local state2, o2 = wait2()
+    t.eq(state2, "rejected", "exchange reject ends as rejected")
+    t.eq(o2.reason, "价格超出涨跌停板", "exchange reject carries StatusMsg")
 end
 
--- 6. timeout: cancel is sent, the order finishes as canceled
+-- 6. Timeout cancel: works before OrderSysID arrives, timer cancels cleanly; cancel error 26 + fill (#9, #10, P12)
 do
     local S, rec = load_trader()
     timers = {}
     local wait, co = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 500 })
     t.eq(#timers, 1, "timeout armed")
-    timers[1]()
-    t.eq(#rec.cancels, 1, "cancel sent on timeout")
-    t.eq(coroutine.status(co), "suspended", "waits for the cancel to be confirmed")
+    -- Fire timeout BEFORE any OnRtnOrder arrives (no OrderSysID yet)
+    timers[1]:fire()
+    t.eq(#rec.cancels, 1, "cancel sent on timeout without OrderSysID")
+    t.eq(rec.cancels[1].front_id, 1, "cancel target carries order's own front_id")
+    t.eq(rec.cancels[1].session_id, 2, "cancel target carries order's own session_id")
+    t.eq(rec.cancels[1].order_ref, "000000000001", "cancel target carries order_ref")
+    t.eq(coroutine.status(co), "suspended", "waits for cancel confirmation")
 
-    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
-        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_Canceled }) }
+    -- OnRspOrderAction echoes FrontID=0/SessionID=0 with ErrorID 26 (already filled)
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspOrderAction", req_id = 102,
+        field = { FrontID = 0, SessionID = 0, OrderRef = "", ExchangeID = "SHFE", OrderSysID = "" },
+        rsp_info = { ErrorID = 26, ErrorMsg = "报单已全成交" } }
     service.on_idle()
-    t.eq(wait(), "canceled", "trade canceled after timeout")
+    t.eq(coroutine.status(co), "suspended", "cancel failure 26 does not end order")
+    t.eq(S.order("1:2:1").last_cancel_error.error_id, 26, "cancel error recorded on original order")
+    t.eq(S.order("0:0:"), nil, "no bogus 0:0 key")
+
+    -- Fill arrives next
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded, VolumeTraded = 1 }) }
+    service.on_idle()
+    t.eq(wait(), "filled", "order finishes as filled after cancel error 26")
 end
 
--- 6b. timeout: only the table form takes one; the positional form arms none
+-- 6b. timeout: only the table form takes one; S.stop() wakes pending trade and cancels timer
 do
     local S = load_trader()
     timers = {}
-    spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OFEN_Open)
+    spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)
     t.eq(#timers, 0, "positional trade: no timeout")
-    spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = "250" })
+    local wait = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = "250" })
     t.eq(#timers, 1, "timeout given as a string")
-    t.eq(timer_ms[1], 250, "timeout converted to a number")
+    t.eq(timers[1].ms, 250, "timeout converted to a number")
+
+    S.stop()
+    local state = wait()
+    t.eq(state, "stopped", "stop wakes pending trade with stopped")
+    t.eq(timers[1].active, false, "stop cancels pending trade timer")
 end
 
 -- 6c. an insert that cannot be sent fails at once and leaves nothing behind
 do
     local S, rec = load_trader()
     rec.fail = "too many requests per second"
-    local msg, entry = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OFEN_Open)()
-    t.eq(msg, "order insertion failed: too many requests per second", "send failure returned")
-    t.eq(entry, nil, "send failure: no entry")
-    t.eq(next(S._order.cache), nil, "send failure: nothing cached")
-    local o, err = S._order:insert("rb2601", 3500, 1, ctp.THOST_FTDC_OFEN_Open)
+    local state, entry = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)()
+    t.eq(state, "failed", "send failure returns failed")
+    t.eq(entry and entry.reason, "too many requests per second", "send failure reason")
+    t.eq(next(S.orders()), nil, "send failure: nothing in order book")
+    local o, err = S._order:insert("rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)
     t.eq(o, nil, "insert: nil on failure")
     t.eq(err, "too many requests per second", "insert: error on failure")
 
     rec.fail = nil
-    local wait = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OFEN_Open)
+    local wait = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)
     rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
         field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_Canceled }) }
     service.on_idle()
     t.eq(wait(), "canceled", "next order after a failure works")
+end
+
+-- 6d. S.query_order returns the full list (not just the first row)
+do
+    local S, rec = load_trader()
+    S._trader.start = function (self) return self end
+    S._trader.is_ready = function () return true end
+    local started = spawn(S.start)
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspSettlementInfoConfirm", req_id = 1, is_last = true }
+    service.on_idle()
+    t.eq(started(), true, "started for query_order")
+
+    S._trader.req = function () return 501 end
+    local wait = spawn(S.query_order)
+    -- Drive the query timer once so req 501 is sent
+    uv.run("once")
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspQryOrder", req_id = 501, is_last = false,
+        field = { InstrumentID = "rb2601", OrderSysID = "1" } }
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspQryOrder", req_id = 501, is_last = true,
+        field = { InstrumentID = "au2612", OrderSysID = "2" } }
+    service.on_idle()
+    local rows = wait()
+    t.eq(type(rows) == "table" and #rows, 2, "query_order returns all orders")
+    t.eq(rows[2].InstrumentID, "au2612", "query_order second row")
 end
 
 -- place / nuke: queries replaced, order:trade recorded and answered by
@@ -214,9 +343,11 @@ local function stub_market(S, positions, opts)
                  UpperLimitPrice = DBL_MAX, LowerLimitPrice = DBL_MAX }
     end
     local results = opts.results or {}
+    local reasons = opts.reasons or {}
     S._order.trade = function (self, args)
         rec.legs[#rec.legs + 1] = args
-        return results[#rec.legs] or "complete", { OrderSysID = tostring(#rec.legs) }
+        local i = #rec.legs
+        return results[i] or "filled", { order_sys_id = tostring(i), reason = reasons[i] }
     end
     return rec
 end
@@ -235,7 +366,7 @@ do
     t.eq(rec.legs[1].volume, -1, "place: sell is negative")
     t.eq(rec.legs[1].price, 3965.4, "place: bid - 2 ticks")
     t.eq(rec.legs[1].timeout, 5000, "place: default timeout")
-    t.eq(p.legs[1].msg, "complete", "place: leg result kept")
+    t.eq(p.legs[1].msg, "filled", "place: leg result kept")
     t.eq(p.exchange, "CFFEX", "place: exchange")
 
     S.place("buy", "IF2611", 1, { slip_ticks = 0, timeout = 800 })
@@ -262,11 +393,11 @@ do
 
     rec = stub_market(S, {
         { InstrumentID = "cu2612", PosiDirection = L, PositionDate = YD, Position = 2, ShortFrozen = 0 },
-    }, { results = { "canceled" } })
+    }, { results = { "rejected" }, reasons = { "31 资金不足" } })
     p = S.place("sell", "cu2612", 3)
     t.eq(#rec.legs, 1, "failed leg: stops")
     t.eq(p.ok, false, "failed leg: not ok")
-    t.eq(p.error, "leg 1 (close_yesterday 2): canceled", "failed leg: error")
+    t.eq(p.error, "leg 1 (close_yesterday 2): rejected: 31 资金不足", "failed leg: error includes reason")
 end
 
 -- 9. place: dry run, bad input, query_only

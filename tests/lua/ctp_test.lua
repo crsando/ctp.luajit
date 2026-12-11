@@ -187,6 +187,7 @@ do
     t.eq(o.SessionID, 400, "identity: SessionID")
     t.eq(o.BrokerID, "9999", "identity: BrokerID")
     t.eq(o.InvestorID, "000001", "identity: InvestorID")
+    t.eq(o.RequestID, 42, "identity: RequestID")
     t.eq(sent.OrderRef, "000000000104", "sent OrderRef")
     t.eq(sent.InstrumentID, "rb2601", "sent InstrumentID")
     t.eq(sent.BrokerID, "9999", "sent BrokerID")
@@ -210,6 +211,46 @@ do
     t.eq(sent.TimeCondition, ctp.THOST_FTDC_TC_IOC, "price 0: IOC")
     t.eq(sent.LimitPrice, 0, "price 0: no limit price")
 
+    -- order_cancel: prefers ExchangeID+OrderSysID (keeping raw spaces), falls
+    -- back to the order's own FrontID+SessionID+OrderRef when OrderSysID is absent
+    local cancel_sent
+    trader.req = function (self, name, fields)
+        cancel_sent = ctp.totable(self:request_struct(name, fields), "CThostFtdcInputOrderActionField")
+        return 55
+    end
+    t.eq((trader:order_cancel { symbol = "rb2601", exchange_id = "SHFE", order_sys_id = "    123",
+        front_id = 1, session_id = 2, order_ref = "000000000001" }), 55, "cancel by sys id")
+    t.eq(cancel_sent.ExchangeID, "SHFE", "cancel ExchangeID")
+    t.eq(cancel_sent.OrderSysID, "    123", "cancel preserves raw OrderSysID padding")
+    t.eq(cancel_sent.OrderRef, "", "cancel by sys id omits OrderRef")
+
+    t.eq((trader:order_cancel { symbol = "rb2601", exchange_id = "", order_sys_id = "",
+        front_id = 7, session_id = 88, order_ref = "000000000009" }), 55, "cancel fallback to front/session/ref")
+    t.eq(cancel_sent.FrontID, 7, "cancel uses order's own FrontID")
+    t.eq(cancel_sent.SessionID, 88, "cancel uses order's own SessionID")
+    t.eq(cancel_sent.OrderRef, "000000000009", "cancel uses order's own OrderRef")
+    t.eq(cancel_sent.OrderSysID, "", "cancel fallback omits OrderSysID")
+
+    t.eq((trader:order_cancel { symbol = "rb2601" }), -101, "cancel without identifiers refused")
+
+    -- password_update: cached password only changes after a successful response
+    local next_pw_req = 70
+    trader.req = function (self, name, fields)
+        next_pw_req = next_pw_req + 1
+        return next_pw_req
+    end
+    local rc1 = trader:password_update("p", "bad_new")
+    t.eq(rc1, 71, "password_update sent")
+    t.eq(ffi.string(trader.trader.password), "p", "password unchanged before response")
+    trader:on_password_update { req_id = 71, rsp_info = { ErrorID = 34, ErrorMsg = "weak" } }
+    t.eq(ffi.string(trader.trader.password), "p", "password unchanged on failed response")
+
+    local rc2 = trader:password_update("p", "good_new")
+    t.eq(rc2, 72, "second password_update sent")
+    -- Broker masks NewPassword in response: falls back to pending_passwords[72]
+    trader:on_password_update { req_id = 72, field = { NewPassword = "" }, rsp_info = { ErrorID = 0, ErrorMsg = "" } }
+    t.eq(ffi.string(trader.trader.password), "good_new", "password committed on success")
+
     -- recv takes the session from a login message itself: queue one as the
     -- SPI thread would
     local dir = os.getenv("CTPC_LIBDIR")
@@ -222,6 +263,15 @@ do
     t.eq(msg and msg.func_name, "OnRspUserLogin", "login message received")
     t.eq(tr.session and tr.session.SessionID, 77, "recv sets the session")
     t.eq(tr:next_order_ref(), "000000000042", "recv grants MaxOrderRef")
+
+    -- recv commits password on OnRspUserPasswordUpdate
+    tr.pending_passwords[88] = "via_recv"
+    local pwf = ctp.new_struct("CThostFtdcUserPasswordUpdateField", { BrokerID = "9999", UserID = "000001" })
+    C.ctp_trader_send(tr.trader, C.ctp_rsp_new("OnRspUserPasswordUpdate", "CThostFtdcUserPasswordUpdateField", 88, true,
+        pwf, ffi.sizeof(pwf), nil, 0))
+    local pwmsg = tr:recv(false)
+    t.eq(pwmsg and pwmsg.func_name, "OnRspUserPasswordUpdate", "password update message received")
+    t.eq(ffi.string(tr.trader.password), "via_recv", "recv commits password on success")
 end
 
 t.done()

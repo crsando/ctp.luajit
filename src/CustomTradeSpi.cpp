@@ -1,4 +1,3 @@
-#include <iostream>
 #include <stdio.h>
 #include <stdlib.h>
 #include "string.h"
@@ -167,6 +166,16 @@ void CustomTradeSpi::fn (tp * pField, CThostFtdcRspInfoField * pRspInfo, int nRe
     ON_RSP_THEN_SEND(fn, tp); \
 }
 
+#define CUSTOM_ERR_RTN(fn, tp) \
+void CustomTradeSpi::fn (tp * pField, CThostFtdcRspInfoField * pRspInfo) { \
+    if (pRspInfo && pRspInfo->ErrorID != 0) { \
+        log_warn("%s | ErrorID:%d", #fn, pRspInfo->ErrorID); \
+    } else { \
+        log_debug("%s", #fn); \
+    } \
+    send_rsp(this->_trader, #fn, #tp, -1, true, pField, sizeof(tp), pRspInfo); \
+}
+
 void CustomTradeSpi::OnRspSettlementInfoConfirm(
 	CThostFtdcSettlementInfoConfirmField * pField,
 	CThostFtdcRspInfoField *pRspInfo,
@@ -193,6 +202,9 @@ CUSTOM_ON(OnRspOrderAction, CThostFtdcInputOrderActionField);
 CUSTOM_ON(OnRspQryInstrumentMarginRate, CThostFtdcInstrumentMarginRateField);
 CUSTOM_ON(OnRspQryTrade, CThostFtdcTradeField);
 CUSTOM_ON(OnRspQryDepthMarketData, CThostFtdcDepthMarketDataField);
+
+CUSTOM_ERR_RTN(OnErrRtnOrderInsert, CThostFtdcInputOrderField);
+CUSTOM_ERR_RTN(OnErrRtnOrderAction, CThostFtdcOrderActionField);
 
 
 void CustomTradeSpi::OnRspQryOrder(CThostFtdcOrderField * pField, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast) {
@@ -331,32 +343,13 @@ void CustomTradeSpi::OnRspUserPasswordUpdate(
     CThostFtdcRspInfoField *pRspInfo,
     int nRequestID, bool bIsLast)
 {
-    if (pRspInfo && pRspInfo->ErrorID != 0) {
-        // 改密失败
-        std::cerr << "=== 密码修改失败 ===" << std::endl;
-        std::cerr << "ErrorID: " << pRspInfo->ErrorID << std::endl;
-
-        switch (pRspInfo->ErrorID) {
-        case 3:
-            std::cerr << "原因: 旧密码错误" << std::endl;
-            break;
-        case 34:
-            std::cerr << "原因: 新密码不符合复杂度要求" << std::endl;
-            break;
-        case 140:
-            std::cerr << "原因: 新旧密码不能相同" << std::endl;
-            break;
-        default:
-            break;
-        }
+    if (isErrorRspInfo(pRspInfo)) {
+        log_warn("OnRspUserPasswordUpdate | Fail | ErrorID:%d", pRspInfo->ErrorID);
     } else {
-        std::cout << "=== 密码修改成功 ===" << std::endl;
-        if (pUserPasswordUpdate) {
-            std::cout << "BrokerID: " << pUserPasswordUpdate->BrokerID << std::endl;
-            std::cout << "UserID: " << pUserPasswordUpdate->UserID << std::endl;
-        }
-        // 下次登录用新密码，当前会话不受影响
+        log_info("OnRspUserPasswordUpdate | Success | BrokerID:%s | UserID:%s",
+            this->_trader->broker, this->_trader->user);
     }
+    ON_RSP_THEN_SEND_FIELD(OnRspUserPasswordUpdate, CThostFtdcUserPasswordUpdateField, pUserPasswordUpdate);
 }
 
 bool CustomTradeSpi::isErrorRspInfo(CThostFtdcRspInfoField *pRspInfo)

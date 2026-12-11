@@ -31,9 +31,10 @@ local function show(p)
         tostring(p.market.last), tostring(p.market.time)))
     for i, leg in ipairs(p.legs) do
         if leg.msg then
+            local e = leg.entry
             print(string.format("  leg %d %s: %s  OrderSysID=%s  %s", i, rules.OFFSET_NAME[leg.offset],
-                tostring(leg.msg), tostring(leg.entry and leg.entry.OrderSysID),
-                tostring(leg.entry and leg.entry.StatusMsg or "")))
+                tostring(leg.msg), tostring(e and (e.order_sys_id or e.OrderSysID)),
+                tostring(e and (e.reason or e.status_msg or e.StatusMsg) or "")))
         end
     end
     if p.ok == false then print("error: " .. tostring(p.error)) end

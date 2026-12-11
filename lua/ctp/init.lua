@@ -360,6 +360,7 @@ function M.new_trader(server)
         defaults = { BrokerID = server.broker, InvestorID = server.user },
         session = nil, -- FrontID / SessionID of the last login; see on_login
         order_ref = 0, -- the last order ref allocated or granted by a login
+        pending_passwords = {}, -- req_id -> new password awaiting OnRspUserPasswordUpdate
     }, Trader)
 end
 
@@ -430,13 +431,20 @@ function Trader:recv_raw(blocking)
     return C.ctp_trader_recv(self.trader, blocking)
 end
 
--- The next message as a table, or nil. A successful OnRspUserLogin also
--- updates the session (on_login) before it is returned.
+-- The next message as a table, or nil. A successful OnRspUserLogin updates
+-- the session (on_login) and a successful OnRspUserPasswordUpdate commits
+-- the cached password (on_password_update) before returning.
 function Trader:recv(blocking)
     local rsp = C.ctp_trader_recv(self.trader, blocking)
     local t = cast_rsp(rsp)
     C.ctp_rsp_free(rsp)
-    if t and t.func_name == "OnRspUserLogin" then self:on_login(t) end
+    if t then
+        if t.func_name == "OnRspUserLogin" then
+            self:on_login(t)
+        elseif t.func_name == "OnRspUserPasswordUpdate" then
+            self:on_password_update(t)
+        end
+    end
     return t
 end
 
@@ -507,27 +515,67 @@ function Trader:order_insert(symbol, price, volume, flag)
         FrontID = self.session.FrontID,
         SessionID = self.session.SessionID,
         OrderRef = ref,
+        RequestID = rc,
     }
 end
 
--- order_cancel(order) or order_cancel(symbol, exchange_id, order_sys_id)
+local function trim(s)
+    if type(s) ~= "string" then return "" end
+    return s:match("^%s*(.-)%s*$")
+end
+
+-- order_cancel(order) or order_cancel(symbol, exchange_id, order_sys_id).
+-- When given an order table (either CTP fields or order_book fields), cancels
+-- by ExchangeID+OrderSysID once known, or falls back to the order's own
+-- FrontID+SessionID+OrderRef before the exchange has assigned OrderSysID.
 function Trader:order_cancel(symbol, exchange_id, order_sys_id)
+    local fields = { ActionFlag = M.THOST_FTDC_AF_Delete }
     if type(symbol) == "table" then
-        local order = symbol
-        symbol = order.InstrumentID
-        exchange_id = order.ExchangeID
-        order_sys_id = order.OrderSysID
+        local o = symbol
+        local inst = o.InstrumentID or o.symbol
+        local raw_exch = o.ExchangeID or o.exchange_id
+        local raw_sysid = o.OrderSysID or o.order_sys_id
+        fields.InstrumentID = inst
+        if trim(raw_exch) ~= "" and trim(raw_sysid) ~= "" then
+            -- Keep raw_sysid verbatim: some exchanges require its leading spaces on cancel.
+            fields.ExchangeID = trim(raw_exch)
+            fields.OrderSysID = raw_sysid
+        else
+            local front_id = o.FrontID or o.front_id
+            local session_id = o.SessionID or o.session_id
+            local raw_ref = o.OrderRef or o.order_ref
+            if front_id == nil or session_id == nil or trim(raw_ref) == "" then
+                return C.CTPC_E_INVALID, M.strerror(C.CTPC_E_INVALID)
+            end
+            fields.FrontID = front_id
+            fields.SessionID = session_id
+            fields.OrderRef = raw_ref
+        end
+    else
+        fields.InstrumentID = symbol
+        fields.ExchangeID = exchange_id
+        fields.OrderSysID = order_sys_id
     end
-    return self:req("OrderAction", {
-        ActionFlag = M.THOST_FTDC_AF_Delete,
-        InstrumentID = symbol,
-        ExchangeID = exchange_id,
-        OrderSysID = order_sys_id,
-    })
+    return self:req("OrderAction", fields)
 end
 
 function Trader:logout()
     return self:req("UserLogout", { UserID = self.defaults.InvestorID })
+end
+
+-- Commit the cached password only after CTP confirms the change succeeded.
+function Trader:on_password_update(rsp)
+    if not rsp then return false end
+    local pending = self.pending_passwords[rsp.req_id]
+    self.pending_passwords[rsp.req_id] = nil
+    if rsp.rsp_info and rsp.rsp_info.ErrorID ~= 0 then return false end
+    local new_pw = (rsp.field and type(rsp.field.NewPassword) == "string" and rsp.field.NewPassword ~= "")
+        and rsp.field.NewPassword or pending
+    if type(new_pw) == "string" and #new_pw < ffi.sizeof(self.trader.password) then
+        ffi.copy(self.trader.password, new_pw)
+        return true
+    end
+    return false
 end
 
 function Trader:password_update(pass_old, pass_new)
@@ -536,10 +584,10 @@ function Trader:password_update(pass_old, pass_new)
         OldPassword = pass_old,
         NewPassword = pass_new,
     })
-    -- The next login uses the new password, whether or not the change
-    -- succeeds; see DESIGN.md.
+    -- Remember pass_new until OnRspUserPasswordUpdate confirms success; a
+    -- failed change must not poison reconnect logins.
     if rc > 0 then
-        ffi.copy(self.trader.password, pass_new)
+        self.pending_passwords[rc] = pass_new
     end
     return rc, err
 end

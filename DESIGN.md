@@ -118,18 +118,18 @@ lib/<CTP_VER>/                         CTP SDK
 | 5 | 查询超时 | 超时回调不取消，可能唤醒同一协程之后在等的别的事 | ✅ 第一轮：每个请求只结束一次（`done`） |
 | 6 | 查询超时 | 超时后条目不出队，后续查询全部阻塞 | ✅ 第一轮：结束时出队，已结束的条目跳过 |
 | 7 | 查询发送 | `pcall` 失败时 req_id 被赋成错误字符串，队列阻塞 | ✅ 第一轮：参数错误时请求立即失败 |
-| 8 | 订单终态 | 只在 `OnRtnTrade` 判断全成，`OnRtnOrder(AllTraded)` 晚到时订单永不结束 | 第二轮 |
-| 9 | 撤单回报 | `OnRspOrderAction` 回显 FrontID/SessionID=0，生成垃圾 key，撤单失败不通知原订单 | 第二轮 |
-| 10 | 超时撤单 | OrderSysID 可能为空；定时器不取消；`_status` 无后续处理 | 第二轮 |
+| 8 | 订单终态 | 只在 `OnRtnTrade` 判断全成，`OnRtnOrder(AllTraded)` 晚到时订单永不结束 | ✅ 第二轮：`ctp.order_book` 双向判定（`OnRtnOrder(AllTraded)` 或去重累计成交量达标），终态幂等不可回退，支持孤儿成交缓存与成交去重 |
+| 9 | 撤单回报 | `OnRspOrderAction` 回显 FrontID/SessionID=0，生成垃圾 key，撤单失败不通知原订单 | ✅ 第二轮：C 侧补转发 `OnErrRtnOrderInsert` / `OnErrRtnOrderAction`；撤单失败按 `pending_cancels[req_id]` → `ExchangeID+OrderSysID` → 当前会话兜底关联原订单，记入 `last_cancel_error` 且不改订单状态 |
+| 10 | 超时撤单 | OrderSysID 可能为空；定时器不取消；`_status` 无后续处理 | ✅ 第二轮：`order_cancel` 无 `OrderSysID` 时回退订单自身 `FrontID+SessionID+OrderRef`；进终态或 `S.stop()` 立即关闭定时器 |
 | 11 | OrderRef | `OnRtnOrder`（含 RESTART 重放）覆盖 `lst_order_ref`；Lua 在调用后读取，与 SPI 线程竞态 | ✅ 第二轮：OrderRef 在 Lua 分配、发单前确定，报单走 `req("OrderInsert")`，发不出时 `trade` 立即返回；删除 `lst_order_ref` 和 `ctp_trader_order_insert` |
 | 12 | 市价单 | 价格为 0 时用 `LastPrice` + IOC，上期所/能源中心等会拒单 | 部分 ✅：`S.place` / `S.nuke` 改用对手价让价的限价单（`ctp.order_rules.aggressive_price`），不再发 price=0；底层 `S.trade` 的 price=0 仍是 LastPrice + IOC |
 | 13 | `nuke` | 用 `OF_Close` 平仓，上期所/能源中心平今失败；查询失败时 `ipairs(nil)` | ✅ 第二轮：`nuke` 走 `S.place` 的规则（`ctp.order_rules.close_plan`），上期所/能源中心按今昨拆 '3' / '4'，跳过已在平仓中的部分；查询失败返回错误 |
-| 14 | 改密 | 请求发出即改缓存密码，失败后重连用错密码 | 第二轮：收到成功回报后再改 |
-| 15 | 改密回报 | 不推给 Lua，用 `std::cout` 输出 | 第二轮 |
+| 14 | 改密 | 请求发出即改缓存密码，失败后重连用错密码 | ✅ 第二轮：收到成功的 `OnRspUserPasswordUpdate` 后才在 `Trader:on_password_update` 写入缓存密码 |
+| 15 | 改密回报 | 不推给 Lua，用 `std::cout` 输出 | ✅ 第二轮：改为统一日志并经 `ON_RSP_THEN_SEND_FIELD` 转发给 Lua |
 | 16 | req_id | 跨线程非原子递增 | ✅ 第一轮：`__atomic_add_fetch` |
 | 17 | 登录 | `start(true)` 无超时；认证/登录/结算失败不推消息，service 线程永久阻塞 | ✅ 行情侧（2.4）、交易侧（2.5） |
-| — | 只读 | `config.read_only or true` 永远为 true 且从未检查 | 第二轮 |
-| — | `query_order` | 只返回第一条委托 | 第二轮 |
+| — | 只读 | `config.read_only or true` 永远为 true 且从未检查 | ✅ 第二轮：`config.query_only == true` 拦截 `trade` / `cancel` / `place` / `nuke` |
+| — | `query_order` | 只返回第一条委托 | ✅ 第二轮：返回全部委托列表（支持按合约过滤） |
 
 ### C 层健壮性（第三轮）
 
@@ -159,8 +159,8 @@ lib/<CTP_VER>/                         CTP SDK
 
 1. ✅ **第一轮：重组与代码生成**：新仓库与改名、私有安装目录、ABI 校验、请求生成器、
    `trader:req()`、查询改用 CTP 原名并在发送失败时立即返回、离线测试。
-2. **第二轮：交易正确性**：查询管理器（请求与回报按名字配对、超时可取消）、订单状态机、
-   报单语义和 OrderRef 移到 Lua、登录状态推送与 `start` 超时、改密回报。
+2. ✅ **第二轮：交易正确性**：查询管理器（超时出队）、订单状态机（`ctp.order_book`）、
+   报单语义和 OrderRef 移到 Lua、登录状态推送与 `start` 超时、改密回报与延迟生效、`query_only`、`query_order`。
 3. **第三轮：C 层健壮性**：上面"C 层健壮性"一节。
 4. 风控闸门，之后才考虑网络入口。
 
