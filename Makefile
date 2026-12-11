@@ -65,13 +65,10 @@ ifeq ($(UNAME_S),Darwin)
 PLATFORM       := macos
 SHLIB_EXT      := dylib
 SHLIB_LDFLAGS  := -dynamiclib -Wl,-rpath,@loader_path -Wl,-dead_strip
-# The SDK ships as frameworks. -framework must reach ld on its own, so no
-# -Wl, prefix here; the search path is $(BUILD_DIR), where the build copies
-# the frameworks (BUILD_CTP_LIBS) and where libctpc is linked.
-CTP_FRAMEWORK  := thostmduserapi_se thosttraderapi_se
-# -F is a linker (ld) option, not a clang driver option: it has to reach ld
-# as such, so it cannot be written -Wl,-F<dir>.
-CTP_LDFLAGS    := $(addprefix -F,$(BUILD_DIR)) $(addprefix -framework ,$(CTP_FRAMEWORK))
+# The CTP SDK libraries are loaded dynamically via dlopen at start time so
+# libctpc stays independent of any single provider (official CTP, openctp,
+# paperctp). Default vendor frameworks are still copied into $(BUILD_DIR).
+CTP_LDFLAGS    :=
 BREW_PREFIX    ?= $(shell brew --prefix 2>/dev/null)
 PLATFORM_CPPFLAGS := $(if $(BREW_PREFIX),-I$(BREW_PREFIX)/include)
 PLATFORM_LDLIBS   := $(if $(BREW_PREFIX),-L$(BREW_PREFIX)/lib) -luv
@@ -100,9 +97,9 @@ SHLIB_EXT      := so
 # $ORIGIN: find the CTP libs next to libctpc.so wherever it is installed,
 # instead of baking an absolute path into the binary.
 SHLIB_LDFLAGS  := -shared -Wl,--as-needed -Wl,-rpath,'$$ORIGIN'
-CTP_LDFLAGS    := -L$(CTP_DIR) -lthostmduserapi_se -lthosttraderapi_se
+CTP_LDFLAGS    :=
 PLATFORM_CPPFLAGS :=
-PLATFORM_LDLIBS   := -luv -lpthread
+PLATFORM_LDLIBS   := -luv -lpthread -ldl
 PLATFORM_LDFLAGS  :=
 UV_ABS_PATH    :=
 UV_RPATH_PATH  :=
@@ -304,7 +301,7 @@ endif
 endif
 endif
 endif
-$(TARGET): $(OBJECTS) $(BUILD_CTP_LIBS)
+$(TARGET): $(OBJECTS)
 	$(CXX) $(ALL_CXXFLAGS) $(ALL_LDFLAGS) $(PLATFORM_LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS)
 	@if [ -n "$(UV_ABS_PATH)" ] && otool -L $@ | grep -q '$(UV_ABS_PATH)'; then \
 		install_name_tool -change '$(UV_ABS_PATH)' '$(UV_RPATH_PATH)' $@; \

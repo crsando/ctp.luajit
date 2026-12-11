@@ -39,6 +39,109 @@ end
 
 local M = {}
 
+local ABI_VERSION = cdefs.build_info:match("^[^%s%-]+%-([0-9]+%.[0-9]+[%.[0-9]+]*)")
+if not ABI_VERSION then
+    error(string.format("ctp: cannot parse ABI version from build_info %q", cdefs.build_info), 0)
+end
+M.abi_version = ABI_VERSION
+
+local SDK_RELPATH = ffi.os == "OSX" and {
+    md = "thostmduserapi_se.framework/Versions/A/thostmduserapi_se",
+    trader = "thosttraderapi_se.framework/Versions/A/thosttraderapi_se",
+} or {
+    md = "libthostmduserapi_se.so",
+    trader = "libthosttraderapi_se.so",
+}
+
+local function file_exists(path)
+    local f = io.open(path, "rb")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+local function trim_trailing_slash(path)
+    return (path:gsub("/+$", ""))
+end
+
+local function parse_ctp_ver(ctp_ver, label)
+    if ctp_ver == nil or ctp_ver == "" then
+        return "ctp", ABI_VERSION
+    end
+    if type(ctp_ver) ~= "string" then
+        error(string.format("%s: ctp_ver must be a string, got %s", label, type(ctp_ver)), 3)
+    end
+    local provider, version = ctp_ver:match("^([a-z0-9_]+)%-(%d[%d%.]*%d)$")
+    if provider and not version:find("%.%.") then
+        if version ~= ABI_VERSION then
+            error(string.format("%s: ctp_ver %q requires ABI %s, but loaded libctpc is %s",
+                label, ctp_ver, version, ABI_VERSION), 3)
+        end
+        return provider, version
+    end
+    if ctp_ver:match("^[a-z0-9_]+$") then
+        return ctp_ver, ABI_VERSION
+    end
+    error(string.format(
+        "%s: invalid ctp_ver %q (expected '<provider>' or '<provider>-<version>', without platform suffix)",
+        label, ctp_ver), 3)
+end
+
+local function add_candidate(list, seen, path)
+    if not path or path == "" or seen[path] then return end
+    seen[path] = true
+    list[#list + 1] = path
+end
+
+local function add_dir_or_lib_candidates(list, seen, base, relpath)
+    base = trim_trailing_slash(base)
+    if base == "" then return end
+    if ffi.os == "OSX" and base:match("%.framework$") then
+        local stem = base:match("([^/]+)%.framework$")
+        add_candidate(list, seen, base .. "/Versions/A/" .. stem)
+        add_candidate(list, seen, base .. "/" .. stem)
+        return
+    end
+    add_candidate(list, seen, base .. "/" .. relpath)
+    add_candidate(list, seen, base)
+end
+
+local function resolve_sdk_lib(kind, ctp_ver, label)
+    local provider = parse_ctp_ver(ctp_ver, label)
+    local relpath = assert(SDK_RELPATH[kind], "unknown sdk kind: " .. tostring(kind))
+    local candidates, seen = {}, {}
+    local libdir = trim_trailing_slash(LIBDIR)
+
+    if provider == "ctp" then
+        add_candidate(candidates, seen, libdir .. "/" .. relpath)
+    else
+        local specific = os.getenv("CTPC_PROVIDER_" .. provider:upper())
+        if specific and specific ~= "" then
+            add_dir_or_lib_candidates(candidates, seen, specific, relpath)
+        end
+        local provider_dirs = os.getenv("CTPC_PROVIDER_DIR")
+        if provider_dirs and provider_dirs ~= "" then
+            for dir in provider_dirs:gmatch("[^:]+") do
+                dir = trim_trailing_slash(dir)
+                if dir ~= "" then
+                    add_candidate(candidates, seen, dir .. "/" .. provider .. "/" .. relpath)
+                end
+            end
+        end
+        add_candidate(candidates, seen, libdir .. "/providers/" .. provider .. "/" .. relpath)
+    end
+
+    for _, path in ipairs(candidates) do
+        if file_exists(path) then
+            return path
+        end
+    end
+    error(string.format("%s: cannot find %s library for ctp_ver %q (checked: %s)",
+        label, kind, ctp_ver or ("ctp-" .. ABI_VERSION), table.concat(candidates, ", ")), 3)
+end
+
 -- load constants (THOST_FTDC_*) directly into the module
 for k, v in pairs(cdefs.constants) do
     M[k] = v
@@ -275,6 +378,8 @@ function M.new_collector(server)
         check_string(md, "broker", server.broker, "new_collector"),
         check_string(md, "user", server.user, "new_collector"))
     md.production_mode = check_production(server.production, "new_collector")
+    local md_lib = resolve_sdk_lib("md", server.ctp_ver, "new_collector")
+    ffi.copy(md.md_lib, check_string(md, "md_lib", md_lib, "new_collector"))
 
     return setmetatable({ md = md }, Collector)
 end
@@ -364,6 +469,8 @@ function M.new_trader(server)
         check_string(trader, "auth_code", server.auth_code or "", "new_trader")
     )
     trader.production_mode = check_production(server.production, "new_trader")
+    local trader_lib = resolve_sdk_lib("trader", server.ctp_ver, "new_trader")
+    ffi.copy(trader.trader_lib, check_string(trader, "trader_lib", trader_lib, "new_trader"))
     return setmetatable({
         trader = trader,
         -- filled into every request whose struct has these fields

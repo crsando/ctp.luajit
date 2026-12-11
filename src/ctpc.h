@@ -50,6 +50,7 @@ typedef struct {
 
     int state; // CTPC_MD_*
     bool production_mode; // true: production API (default), false: evaluation API (CTP 6.7.13+)
+    char md_lib[512]; // dynamic library path; empty uses default next to libctpc
 
     void * _spi;
     void * _api;
@@ -118,6 +119,7 @@ typedef struct _ctp_trader_t {
 
     int state; // CTPC_TRADER_*
     bool production_mode; // true: production API (default), false: evaluation API (CTP 6.7.13+)
+    char trader_lib[512]; // dynamic library path; empty uses default next to libctpc
 
     // session info, from OnRspUserLogin
     // Written by the SPI thread at login. Lua does not read these to place

@@ -314,8 +314,12 @@ struct search {
 static int
 find_object(struct dl_phdr_info *info, size_t size, void *data) {
     struct search *s = data;
-    const char *name = strrchr(info->dlpi_name, '/');
-    name = name != NULL ? name + 1 : info->dlpi_name;
+    const char *name = info->dlpi_name;
+    if (strchr(s->soname, '/') == NULL) {
+        const char *slash = strrchr(name, '/');
+        if (slash != NULL)
+            name = slash + 1;
+    }
     if (strcmp(name, s->soname) != 0)
         return 0;
     s->result = patch_object(info);
@@ -371,8 +375,6 @@ init(void) {
         int n = ctp_stdio_patch(ctp_libraries[i]);
         if (n > 0)
             log_debug("ctp stdio | %s | %d slots redirected", ctp_libraries[i], n);
-        else
-            log_warn("ctp stdio | %s | output not redirected (%d)", ctp_libraries[i], n);
     }
 #endif
 }
@@ -380,4 +382,29 @@ init(void) {
 void
 ctp_stdio_init(void) {
     pthread_once(&init_once, init);
+}
+
+void
+ctp_stdio_patch_library(const char *path) {
+    ctp_stdio_init();
+#ifdef CTP_STDIO_SUPPORTED
+    if (path == NULL || path[0] == '\0')
+        return;
+    if (__atomic_load_n(&output_mode, __ATOMIC_RELAXED) == CTP_OUTPUT_KEEP)
+        return;
+    int n = ctp_stdio_patch(path);
+    if (n < 0) {
+        const char *base = strrchr(path, '/');
+        if (base != NULL)
+            n = ctp_stdio_patch(base + 1);
+    }
+    if (n > 0)
+        log_debug("ctp stdio | %s | %d slots redirected", path, n);
+    else if (n == 0)
+        log_debug("ctp stdio | %s | no stdio slots to redirect", path);
+    else
+        log_warn("ctp stdio | %s | output not redirected (%d)", path, n);
+#else
+    (void)path;
+#endif
 }

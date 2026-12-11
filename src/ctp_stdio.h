@@ -25,6 +25,8 @@ enum { CTP_OUTPUT_KEEP, CTP_OUTPUT_LOG, CTP_OUTPUT_NULL };
 // Patch the CTP SDK libraries according to CTPC_OUTPUT. Call before
 // the first CreateFtdc*Api, while no SDK thread is running.
 void ctp_stdio_init(void);
+// Patch a specific dlopen-loaded SDK library path according to CTPC_OUTPUT.
+void ctp_stdio_patch_library(const char *path);
 
 // Building blocks of ctp_stdio_init, exposed for tests.
 // ctp_stdio_set_mode prepares the replacement streams for LOG or NULL.
