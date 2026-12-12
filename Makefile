@@ -149,12 +149,14 @@ GEN_H   := $(GEN_DIR)/ctpc_req.h
 GEN_CPP := $(GEN_DIR)/ctpc_req.cpp
 CDEFS   := $(BUILD_DIR)/cdefs.lua
 
-# Installed layout: each SDK version gets its own private library directory
-# (libctpc.so finds the SDK libraries next to it through $ORIGIN); the Lua
-# module is shared and its config.lua points at the last version installed.
-PKG_LIB_DIR := $(PREFIX)/lib/ctp.luajit/$(CTP_VER)
-INCLUDE_DIR := $(PREFIX)/include/ctp.luajit
-LUA_DIR     := $(PREFIX)/share/lua/5.1/ctp
+# Installed layout: libctpc and cdefs.lua live in $(PREFIX)/lib/ctp.luajit/;
+# SDK dynamic libraries live under provider/<name>/ (official vendor SDK under
+# provider/ctp/, optional simulators such as paperctp under provider/paperctp/).
+# Development build/$(CTP_VER)/ stays untouched.
+PKG_LIB_DIR      := $(PREFIX)/lib/ctp.luajit
+PROVIDER_CTP_DIR := $(PKG_LIB_DIR)/provider/ctp
+INCLUDE_DIR      := $(PREFIX)/include/ctp.luajit
+LUA_DIR          := $(PREFIX)/share/lua/5.1/ctp
 
 # Only the public API headers are installed; msgq/log/macros are internal.
 PUBLIC_HEADERS := $(SRC_DIR)/ctpc.h $(GEN_H)
@@ -336,15 +338,15 @@ distclean:
 	$(RM) -r build
 
 # config.lua is generated at install time so the Lua side finds the library
-# directory of the version just installed.
+# directory of the installed build.
 install: all
-	install -d -m 0755 $(DESTDIR)$(PKG_LIB_DIR) $(DESTDIR)$(INCLUDE_DIR) $(DESTDIR)$(LUA_DIR)/templates
+	install -d -m 0755 $(DESTDIR)$(PKG_LIB_DIR) $(DESTDIR)$(PROVIDER_CTP_DIR) $(DESTDIR)$(INCLUDE_DIR) $(DESTDIR)$(LUA_DIR)/templates
 	install -m 0755 $(TARGET) $(DESTDIR)$(PKG_LIB_DIR)/
 ifeq ($(PLATFORM),macos)
-	$(RM) -r $(addprefix $(DESTDIR)$(PKG_LIB_DIR)/,$(notdir $(CTP_LIBS)))
-	cp -R $(CTP_LIBS) $(DESTDIR)$(PKG_LIB_DIR)/
+	$(RM) -r $(addprefix $(DESTDIR)$(PROVIDER_CTP_DIR)/,$(notdir $(CTP_LIBS)))
+	cp -R $(CTP_LIBS) $(DESTDIR)$(PROVIDER_CTP_DIR)/
 else
-	install -m 0755 $(CTP_LIBS) $(DESTDIR)$(PKG_LIB_DIR)/
+	install -m 0755 $(CTP_LIBS) $(DESTDIR)$(PROVIDER_CTP_DIR)/
 endif
 	install -m 0644 $(CDEFS) $(DESTDIR)$(PKG_LIB_DIR)/
 	install -m 0644 $(PUBLIC_HEADERS) $(CTP_HEADERS) $(DESTDIR)$(INCLUDE_DIR)/
@@ -354,11 +356,13 @@ endif
 		> $(DESTDIR)$(LUA_DIR)/config.lua
 	chmod 0644 $(DESTDIR)$(LUA_DIR)/config.lua
 
-# Removes this CTP_VER's libraries, and the headers and Lua module shared by
-# all versions.
+# Removes libctpc, cdefs.lua, provider/ctp, headers and Lua module; leaves
+# sibling providers such as provider/paperctp intact.
 uninstall:
-	$(RM) -r $(DESTDIR)$(PKG_LIB_DIR)
-	-rmdir $(DESTDIR)$(PREFIX)/lib/ctp.luajit 2>/dev/null
+	$(RM) $(DESTDIR)$(PKG_LIB_DIR)/$(notdir $(TARGET)) $(DESTDIR)$(PKG_LIB_DIR)/cdefs.lua
+	$(RM) -r $(DESTDIR)$(PROVIDER_CTP_DIR)
+	-rmdir $(DESTDIR)$(PKG_LIB_DIR)/provider 2>/dev/null || true
+	-rmdir $(DESTDIR)$(PKG_LIB_DIR) 2>/dev/null || true
 	$(RM) -r $(DESTDIR)$(INCLUDE_DIR)
 	$(RM) -r $(DESTDIR)$(LUA_DIR)
 

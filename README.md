@@ -192,17 +192,24 @@ macOS 上已知的差异只有两处：CTP SDK 的输出改道不做（等同 `C
 以及 flow 文件目录用 `$TMPDIR`（macOS 没有 `/dev/shm`，可用 `CTPC_FLOW_DIR` 覆盖）。
 
 构建输出在 `build/<CTP_VER>/`：`libctpc.so`/`libctpc.dylib`、与它配套生成的 `cdefs.lua`，
-以及复制过来的 CTP 动态库。安装后的布局：
+以及复制过来的 CTP 动态库。编译期固定一个 SDK 版本，安装后的目录布局按 `provider` 分层：
 
 ```
-$(PREFIX)/lib/ctp.luajit/<CTP_VER>/   libctpc.so、cdefs.lua、CTP 动态库（每个 SDK 版本一个目录）
-$(PREFIX)/share/lua/5.1/ctp/          Lua 模块；config.lua 记录最近一次安装的库目录
-$(PREFIX)/include/ctp.luajit/         ctpc.h、ctpc_req.h 和 CTP 类型头文件（供 C 使用）
+$(PREFIX)/lib/ctp.luajit/
+├── libctpc.so / libctpc.dylib     C 桥接库
+├── cdefs.lua                      与 libctpc 同次构建生成的 FFI 声明
+└── provider/
+    ├── ctp/                       官方 CTP 行情与交易动态库（由本仓库 install）
+    └── paperctp/                  可选模拟交易动态库（由 paperctp 等外部仓库 install）
+$(PREFIX)/share/lua/5.1/ctp/       Lua 模块；config.lua 记录安装库目录
+$(PREFIX)/include/ctp.luajit/      ctpc.h、ctpc_req.h 和 CTP 类型头文件（供 C 使用）
 ```
 
 `require "ctp"` 先看环境变量 `CTPC_LIBDIR`，没有再用 `ctp/config.lua` 里的库目录，
-从中加载 `cdefs.lua` 和 `libctpc.so`，并核对两者的 `ctpc_build_info()` 是否来自同一次构建，
-不一致直接报错。不安装、直接用构建目录：
+从中加载 `cdefs.lua` 和 `libctpc.so`/`libctpc.dylib`，并核对两者的 `ctpc_build_info()` 是否来自同一次构建，
+不一致直接报错。账号配置通过 `provider` 选择底层实现（默认 `"ctp"`，模拟盘为 `"paperctp"`），
+查找顺序为：环境变量 `CTPC_PROVIDER_<PROVIDER>`（开发/测试覆盖）→ `<LIBDIR>/provider/<provider>/`（开发期 `provider = "ctp"` 还会回退到 `<LIBDIR>/`）。
+不安装、直接用构建目录：
 
 ```bash
 export CTPC_LIBDIR=$PWD/build/ctp-6.7.10

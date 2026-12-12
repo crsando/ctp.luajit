@@ -45,10 +45,11 @@ lib/<CTP_VER>/                         CTP SDK
   装在同一个版本目录；`ctpc_build_info()`（SDK 版本 + cdef 文本哈希）与 `cdefs.lua` 不一致时，
   `require "ctp"` 直接报错，避免结构体布局静默错位。
 
-### 2.3 私有安装目录 ✅
+### 2.3 私有安装目录与 Provider 分层 ✅
 
-- `lib/ctp.luajit/<CTP_VER>/` 存放 libctpc.so 和对应 SDK 库，多个 SDK 版本可并存，不往
-  `/usr/local/lib` 放任何 `libthost*.so`。Lua 按绝对路径 `ffi.load`，不依赖动态链接器搜索路径。
+- `$(PREFIX)/lib/ctp.luajit/` 存放 `libctpc` 和 `cdefs.lua`，各 SDK 动态库按 `provider/<name>/` 存放
+  （官方库在 `provider/ctp/`，模拟盘等兼容库在 `provider/paperctp/`），不往 `/usr/local/lib` 根下放任何 `libthost*.so`。
+- 编译期固定一个 SDK 版本，运行时账号通过 `provider` 字段切换实现。Lua 按绝对路径 `ffi.load`，不依赖动态链接器搜索路径。
 
 ### 2.4 行情侧：状态事件化与启动 ✅
 

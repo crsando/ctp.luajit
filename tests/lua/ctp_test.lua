@@ -112,60 +112,43 @@ do
     t.raises(function () ctp.new_trader { front_addr = "127.0.0.1:1", broker = "9999", user = "u", pass = "p" } end,
         "must look like tcp://host:port", "trader front without protocol")
 
-    -- ctp_ver resolution (provider shorthand, full provider-version, ABI and format checks)
-    t.eq(type(ctp.abi_version), "string", "abi_version exposed")
+    -- provider resolution (default "ctp", explicit provider, format and missing-library checks)
     local default_trader_lib = ffi.string(trader.trader.trader_lib)
     local default_md_lib = ffi.string(default_md.md.md_lib)
     t.eq(default_trader_lib ~= "", true, "default trader resolves library path")
     t.eq(default_md_lib ~= "", true, "default collector resolves library path")
-    local short_tr = ctp.new_trader {
-        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p", ctp_ver = "ctp",
+    local explicit_tr = ctp.new_trader {
+        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p", provider = "ctp",
     }
-    t.eq(ffi.string(short_tr.trader.trader_lib), default_trader_lib, "trader ctp shorthand matches default")
-    local full_tr = ctp.new_trader {
-        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p",
-        ctp_ver = "ctp-" .. ctp.abi_version,
+    t.eq(ffi.string(explicit_tr.trader.trader_lib), default_trader_lib, "trader explicit provider=ctp matches default")
+    local explicit_md = ctp.new_collector {
+        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", provider = "ctp",
     }
-    t.eq(ffi.string(full_tr.trader.trader_lib), default_trader_lib, "trader full ctp-<abi> matches default")
-    local full_md = ctp.new_collector {
-        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001",
-        ctp_ver = "ctp-" .. ctp.abi_version,
-    }
-    t.eq(ffi.string(full_md.md.md_lib), default_md_lib, "collector full ctp-<abi> matches default")
-    local short_md = ctp.new_collector {
-        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", ctp_ver = "ctp",
-    }
-    t.eq(ffi.string(short_md.md.md_lib), default_md_lib, "collector ctp shorthand matches default")
+    t.eq(ffi.string(explicit_md.md.md_lib), default_md_lib, "collector explicit provider=ctp matches default")
     t.raises(function ()
         ctp.new_trader {
             front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p",
-            ctp_ver = "ctp-" .. ctp.abi_version .. "-macos",
+            provider = "ctp-6.7.13",
         }
-    end, "without platform suffix", "platform suffix rejected in ctp_ver")
+    end, "invalid provider", "versioned provider string rejected")
     t.raises(function ()
         ctp.new_trader {
             front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p",
-            ctp_ver = "paperctp-0.0.0",
+            provider = "openctp",
         }
-    end, "requires ABI 0.0.0", "mismatched ABI rejected")
-    t.raises(function ()
-        ctp.new_trader {
-            front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p",
-            ctp_ver = "openctp-" .. ctp.abi_version,
-        }
-    end, "cannot find trader library", "missing external provider rejected")
+    end, "cannot find trader library", "missing external trader provider rejected")
     t.raises(function ()
         ctp.new_collector {
             front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001",
-            ctp_ver = "openctp-" .. ctp.abi_version,
+            provider = "openctp",
         }
     end, "cannot find md library", "missing external md provider rejected")
     t.raises(function ()
         ctp.new_trader {
             front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p",
-            ctp_ver = 123,
+            provider = 123,
         }
-    end, "ctp_ver must be a string", "non-string ctp_ver rejected")
+    end, "provider must be a string", "non-string provider rejected")
 end
 
 -- requests: before start every request fails at once, without a request id

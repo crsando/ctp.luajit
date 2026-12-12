@@ -68,12 +68,17 @@ std::string default_sdk_path(bool is_trader) {
     if (dir.empty())
         return {};
 #ifdef __APPLE__
-    return dir + (is_trader
-        ? "/thosttraderapi_se.framework/Versions/A/thosttraderapi_se"
-        : "/thostmduserapi_se.framework/Versions/A/thostmduserapi_se");
+    const char *rel = is_trader
+        ? "thosttraderapi_se.framework/Versions/A/thosttraderapi_se"
+        : "thostmduserapi_se.framework/Versions/A/thostmduserapi_se";
 #else
-    return dir + (is_trader ? "/libthosttraderapi_se.so" : "/libthostmduserapi_se.so");
+    const char *rel = is_trader ? "libthosttraderapi_se.so" : "libthostmduserapi_se.so";
 #endif
+    std::string installed = dir + "/provider/ctp/" + rel;
+    struct stat st{};
+    if (stat(installed.c_str(), &st) == 0)
+        return installed;
+    return dir + "/" + rel;
 }
 
 std::string resolve_sdk_path(const char *requested, bool is_trader) {

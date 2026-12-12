@@ -55,8 +55,9 @@ entry.lua                          根 service（service.root）
 `make install` 之后，`require "ctp"` 按安装时生成的 `ctp/config.lua` 找到库目录：
 
 ```text
-/usr/local/share/lua/5.1/ctp/            Lua 模块
-/usr/local/lib/ctp.luajit/ctp-6.7.10/    libctpc.so、cdefs.lua、CTP 动态库
+/usr/local/share/lua/5.1/ctp/              Lua 模块
+/usr/local/lib/ctp.luajit/                 libctpc.so、cdefs.lua
+/usr/local/lib/ctp.luajit/provider/ctp/    官方 CTP 动态库
 ```
 
 不安装时，可以设置 `CTPC_LIBDIR` 指向构建目录，见根目录 README。
