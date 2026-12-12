@@ -22,10 +22,23 @@ lib/<CTP_VER>/                         CTP SDK
 1. CTP 回调线程中，`OnRtnXxx/OnRspXxx` 把参数复制进一条 `ctp_rsp_t`（一次分配），推入队列，
    再 `uv_async_send` 唤醒 Lua 侧 libuv loop。见 [docs/ctp_rsp.md](docs/ctp_rsp.md)。
 2. Lua 服务在 `on_idle` 中非阻塞地取空队列，按 `cdefs.lua` 的 struct 布局转成 table。
-3. 查询：入队 → 1 次/秒 流控 → `trader:req()` → 按 `req_id` 收集 → `is_last` 时恢复协程。
+3. 查询入队后串行发送，按 `req_id` 收集回包，成功时在 `is_last` 恢复协程。
 4. 下单：用 FrontID+SessionID+OrderRef 生成 key，`OnRtnOrder/OnRtnTrade` 更新状态，到终态时恢复协程。
 
 ## 2. 关键设计决定
+
+### Trader 查询间隔与 ErrorID 90 重试
+
+队头独占发送机会，两次发送至少间隔 50ms。查询专属回调和 `OnRspError` 都按队头的
+`req_id` 匹配。收到 ErrorID 90（查询未就绪）后，保留协程和查询参数，丢弃本次的部分行和请求号。
+从收到错误起，用单调时钟再等至少 50ms，然后重发。新尝试取得自己的请求号，旧请求的迟到回包会被忽略。
+连续收到 90 时沿用入队时设置的 10 秒总超时。重试期间断线会结束这笔查询。同步发送返回
+`-2`、`-3` 或其他负数时，调用方直接收到发送错误。
+
+2026-12-12 在 macOS 上运行 `make test` 通过。查询队列测试从两种回调连续注入 90，
+验证重发时间、部分结果清理、迟到回包、排队顺序，以及重试期间的超时与断线。
+同日使用 `simnow-7x24` 做只读验证时，交易前置 TCP 连接被拒绝，启动等待 10 秒后超时。
+实际发送查询 0 笔，柜台是否在此发送间隔返回 90 及其真实重试延迟仍待验证。
 
 ### 2.1 请求：生成的底层 + Lua 上层 ✅
 

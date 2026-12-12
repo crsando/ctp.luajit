@@ -157,4 +157,61 @@ do
     timeouts[#timeouts]()
 end
 
+-- An asynchronous 90 invalidates one attempt, including any partial rows.
+do
+    local sent = {}
+    trader.req = function (_, name)
+        sent[#sent + 1] = { name = name, at = uv.hrtime() }
+        return 300 + #sent
+    end
+    local function response(name, id, last, field, error_id)
+        inbox[#inbox + 1] = { func_name = name, req_id = id, is_last = last,
+            field = field, rsp_info = error_id and { ErrorID = error_id, ErrorMsg = "retry" } }
+        service.on_idle()
+    end
+    local function wait_sent(n)
+        wait_until(function () return #sent == n end, "sent attempt " .. n)
+    end
+    local before = #timeouts
+    local pos, acct = spawn(S.query_position), spawn(S.query_account)
+    wait_sent(1)
+    response("OnRspQryInvestorPosition", 301, false, { InstrumentID = "partial" })
+    for i, name in ipairs({ "OnRspError", "OnRspQryInvestorPosition" }) do
+        local at = uv.hrtime()
+        response(name, 300 + i, true, nil, 90)
+        wait_sent(i + 1)
+        t.eq(sent[i + 1].name, "QryInvestorPosition", "retry keeps FIFO")
+        t.eq(sent[i + 1].at - at >= 50e6, true, "retry waits 50ms after response")
+        response("OnRspQryInvestorPosition", 300 + i, true, { InstrumentID = "late" })
+    end
+    response("OnRspQryInvestorPosition", 303, true, { InstrumentID = "fresh" })
+    local rows = pos()
+    t.eq(#rows, 1, "discard partial and late rows")
+    t.eq(rows[1].InstrumentID, "fresh", "successful retry rows")
+    wait_sent(4)
+    t.eq(sent[4].at - sent[3].at >= 50e6, true, "space different queries")
+    response("OnRspError", 304, true, nil, 90)
+    t.eq(#timeouts, before + 2, "one deadline per logical query")
+    timeouts[#timeouts]()
+    t.eq(select(2, acct()), "timedout", "timeout during retry delay")
+
+    local next_query = spawn(S.query_position)
+    wait_sent(5)
+    t.eq(sent[5].name, "QryInvestorPosition", "expired query never retried")
+    response("OnRspError", 305, true, nil, 91)
+    t.eq(select(2, next_query()), "91 retry", "other errors terminate")
+
+    local pending = spawn(S.query_position)
+    wait_sent(6)
+    response("OnRspError", 306, true, nil, 90)
+    response("OnFrontDisconnected", -1, true)
+    t.eq(select(2, pending()), "disconnected", "disconnect during retry delay")
+    response("OnRspSettlementInfoConfirm", 4, true)
+    local after_reconnect = spawn(S.query_account)
+    wait_sent(7)
+    t.eq(sent[7].name, "QryTradingAccount", "no retry after disconnect")
+    response("OnRspQryTradingAccount", 307, true, { Balance = 7 })
+    t.eq(after_reconnect().Balance, 7, "next query completes after reconnect")
+end
+
 t.done()

@@ -5,7 +5,7 @@
 --                              失败返回 nil, err（此时已经 stop）
 --   S.stop()
 --   S.status()                 状态、会话、重连次数、最近一次错误
---   S.query_account() ...      查询，按 1 次/秒流控
+--   S.query_account() ...      查询，发送间隔至少 50ms
 --   S.trade(...)               下单并等待终态（filled/canceled/rejected/failed/stopped）
 --   S.cancel(key_or_order)     撤单（返回 req_id 或 nil, err）
 --   S.orders() / S.order(key)  查询当日订单簿
@@ -78,13 +78,16 @@ local status = {
 -- warp query request/response
 -- hard rule: one query at a time, a queue is used to ensure this
 --
+local QUERY_INTERVAL_NS = 50 * 1000000
+local QUERY_NOT_READY = 90
+
 local query = {
     start_index = 1,
     last_index = 0,
     max_length = 100,
 
     timer = uv.new_timer(),
-    timer_wall_ms = nil,
+    next_send_ns = 0,
     
     reorder = function(self)
             local s, e = self.start_index, self.last_index
@@ -127,16 +130,12 @@ local query = {
                 }
 
             -- 注意：我们这里永远只是enqueue，我们并不会在这里立即处理
-            -- 所有的处理在on_idle里头进行流量控制
+            -- 定时器发送请求，on_idle 接收回报
             local _, enqueue_err = self:enqueue(entity)
             if enqueue_err then
                 return enqueue_err, nil
             end
 
-            -- 这个process本质是在维护一个timer
-            -- 如果query中有东西，那么每隔interval_ms就执行一次
-            -- 否则就停止timer
-            -- 此处的目的是如果还有东西的话，保证timer会继续执行下去
             self:process()
 
             -- request 的硬性约束：一个request最多接受等待10秒，否则强制结束，避免让一个session一直挂在那里
@@ -173,6 +172,7 @@ local query = {
             entity.done = true
             if self:first() == entity then
                 self:dequeue()
+                self:process()
             end
             service.resume_session(entity.session, err, rst)
         end,
@@ -180,7 +180,7 @@ local query = {
     -- 断线：正在等回报的请求不会再有回报，立即失败；还没发出的留在队列里
     abort_inflight = function(self, err)
             local q = self:first()
-            if q and q.req_id and not q.done then
+            if q and (q.req_id or q.retrying) and not q.done then
                 self:finish(q, err)
             end
         end,
@@ -217,59 +217,31 @@ local query = {
 
     -- send the real ctp request/query by trader
     process = function(self)
-            -- 两次查询之间的最小间隔
-            local interval_ms = 1000
-
-            local function get_current_ms()
-                local sec, usec = uv.gettimeofday()
-                -- sec 是秒，usec 是微秒
-                return sec * 1000 + math.floor(usec / 1000)
+            local q = self:first()
+            while q and q.done do
+                self:dequeue()
+                q = self:first()
             end
+            if not q or q.req_id or self.timer:is_active() then return end
+            if status.state ~= "ready" or not trader:is_ready() then return end
 
-            local function process_step() 
-                -- 我们在这里强制检查
-                -- 若trader尚未ready，什么都不做，继续保留在其中
-                if not trader:is_ready() then return 0 end
-                local q = self:first()
-                -- 已经结束（超时）的请求直接丢弃
-                while q and q.done do
-                    self:dequeue()
-                    q = self:first()
+            local delay_ms = math.max(0, math.ceil((self.next_send_ns - uv.hrtime()) / 1000000))
+            self.timer:start(delay_ms, 0, function()
+                -- The head may have timed out or the connection may have changed.
+                if self:first() ~= q or uv.hrtime() < self.next_send_ns then
+                    return self:process()
                 end
-                if q and (not q.req_id) then 
-                    -- 设置下一次query的最小时间戳，当前时间+1s
-                    self.timer_wall_ms = get_current_ms() + interval_ms
-                    local ok, rc, err = pcall(trader.req, trader, q.name, q.fields)
-
-                    if not ok then
-                        self:finish(q, rc) -- 请求名或字段错误
-                    elseif rc < 0 then
-                        self:finish(q, err) -- 没有发出去，不会有回报
-                    else
-                        q.req_id = rc
-                    end
-
-                    return 1 -- did something
-                else 
-                    return 0 -- did nothing
+                if status.state ~= "ready" or not trader:is_ready() then return end
+                local ok, rc, err = pcall(trader.req, trader, q.name, q.fields)
+                self.next_send_ns = uv.hrtime() + QUERY_INTERVAL_NS
+                if not ok then
+                    self:finish(q, rc)
+                elseif rc < 0 then
+                    self:finish(q, err)
+                else
+                    q.req_id = rc
                 end
-            end
-
-            if not self.timer:is_active() then 
-                local curr_ms = get_current_ms()
-                local delta_ms; do 
-                        delta_ms = (self.timer_wall_ms or curr_ms) - curr_ms
-                        delta_ms = (delta_ms > 0) and delta_ms or 0
-                    end
-                
-                self.timer:start(delta_ms, interval_ms, function()
-                        if not self:first() then 
-                            self.timer:stop()
-                        else 
-                            process_step()
-                        end
-                    end)
-            end
+            end)
         end,
 
     -- 当我们从Trader接收到OnRspXXX这类消息的时候，Update对应的Request Cache，如果is_last，则self:finish完成一个request的处理。
@@ -279,9 +251,23 @@ local query = {
             if not q then return end
 
             -- check request id for a match, ignore if not matched
-            if not ( q.req_id == rsp.req_id ) then 
+            if not q.req_id or q.req_id ~= rsp.req_id then
                 service.log.debug("req_id not match, ignore reponse | %s | req_id : %d", rsp.func_name, rsp.req_id)
                 return 
+            end
+
+            local info = rsp.rsp_info
+            if info and info.ErrorID == QUERY_NOT_READY then
+                service.log.debug("trader | %s req_id=%d ErrorID=90, retry in 50ms", q.name, q.req_id)
+                q.req_id = nil
+                q.cache = {}
+                q.retrying = true
+                self.next_send_ns = uv.hrtime() + QUERY_INTERVAL_NS
+                self:process()
+                return
+            elseif info and info.ErrorID ~= 0 then
+                self:finish(q, string.format("%d %s", info.ErrorID, info.ErrorMsg or ""))
+                return
             end
 
             -- cache rst
@@ -401,6 +387,7 @@ function R.OnRspSettlementInfoConfirm(rsp)
         service.log.info("trader | ready")
     end
     set_state("ready")
+    query:process()
     if pending_start then
         finish_start(pending_start, true)
     end
@@ -523,9 +510,9 @@ function S.query_instrument(symbol)
     service.log.debug("S.query_instrument | %s", symbol)
     symbol = symbol or ""
 
-    local ok, rst = query:request("QryInstrument", { InstrumentID = symbol })
+    local err, rst = query:request("QryInstrument", { InstrumentID = symbol })
 
-    if not rst then return nil end
+    if not rst then return nil, err end
 
     -- 由于当前我们只关心期货数据，不关心期权，所以这里做一个非常简单的过滤
     local info = {}; do 

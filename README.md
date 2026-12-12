@@ -70,8 +70,9 @@ service.call("trader", "status")  -- state / front_id / session_id / trading_day
   `"disconnected"` 失败，排队中的查询等重新就绪后再发。未启动时查询立即返回 `"not started"`。
 - 用真实前置检查（只查询、不下单）：`luajit examples/trader_smoke.lua <profile>`。
 
-模板在此之上提供按 1 次/秒流控的查询队列（`S.query_account` 等）
-和订单簿。
+`S.query_account` 等查询共用串行队列，两次发送至少间隔 50ms。收到当前请求的 ErrorID 90 后，
+模板丢弃本次的部分结果，等待至少 50ms 再发起同一查询。排队、回包和重试共用入队时设置的 10 秒超时。
+模板还提供订单簿。
 
 ---
 
