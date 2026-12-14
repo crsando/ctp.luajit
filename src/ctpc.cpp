@@ -20,6 +20,7 @@
 extern "C" {
 #include "log.h"
 #include "ctp_stdio.h"
+#include "flow.h"
 #include "ctpc.h"
 }
 
@@ -200,88 +201,6 @@ CThostFtdcTraderApi *create_trader_api(const char *lib_path, const char *flow, b
 
 extern "C" {
 
-/*
- * CTP flow files (*.con) go to <base>/<root>/<broker>/<user>/.
- *
- * Linux: /dev/shm, a tmpfs, as the SDK expects.
- * macOS: there is no /dev/shm; $TMPDIR is a per-user directory under
- * /var/folders, which is both writable and private, unlike /tmp.
- * CTPC_FLOW_DIR overrides either.
- */
-static const char * ctp_flow_base(void) {
-    const char * env = getenv("CTPC_FLOW_DIR");
-    if (env != NULL && env[0] == '/')
-        return env;
-#ifdef __APPLE__
-    env = getenv("TMPDIR");
-    if (env != NULL && env[0] == '/')
-        return env;
-    return "/tmp";
-#else
-    return "/dev/shm";
-#endif
-}
-
-
-// mkdir one level, then make sure it is a real directory owned by us
-static int ctp_flow_mkdir(const char * path) {
-    struct stat st;
-    if (mkdir(path, 0700) != 0 && errno != EEXIST) {
-        log_error("flow path | mkdir %s | %s", path, strerror(errno));
-        return -1;
-    }
-    if (lstat(path, &st) != 0) {
-        log_error("flow path | lstat %s | %s", path, strerror(errno));
-        return -1;
-    }
-    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
-        log_error("flow path | %s is not a directory owned by uid %d", path, (int)getuid());
-        return -1;
-    }
-    return 0;
-}
-
-// build <base>/<root>/<broker>/<user>/ (with trailing '/') and create it
-static int ctp_flow_path(char * out, size_t n, const char * root, const char * broker, const char * user) {
-    const char * parts[3] = { root, broker, user };
-    const char * base = ctp_flow_base();
-    int base_len = snprintf(out, n, "%s", base);
-    if (base_len < 0 || (size_t)base_len >= n) {
-        log_error("flow path | base too long: %s", base);
-        return -1;
-    }
-    size_t len = (size_t)base_len;
-
-    // A base from the environment may end with '/'; do not double it.
-    while (len > 1 && out[len - 1] == '/')
-        out[--len] = '\0';
-
-    for (int i = 0; i < 3; i++) {
-        const char * p = (parts[i] && parts[i][0]) ? parts[i] : "_";
-        if (strchr(p, '/') || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) {
-            log_error("flow path | invalid component: %s", p);
-            return -1;
-        }
-        int r = snprintf(out + len, n - len, "/%s", p);
-        if (r < 0 || (size_t)r >= n - len) {
-            out[len] = '\0';
-            log_error("flow path | too long: %s/%s", out, p);
-            return -1;
-        }
-        len += (size_t)r;
-        if (ctp_flow_mkdir(out) != 0)
-            return -1;
-    }
-
-    if (len + 1 >= n) {
-        log_error("flow path | too long: %s/", out);
-        return -1;
-    }
-    out[len] = '/';
-    out[len + 1] = '\0';
-    return 0;
-}
-
 // RegisterFront crashes inside the SDK on an address without "protocol://"
 // (e.g. "1.2.3.4:5" instead of "tcp://1.2.3.4:5"), so refuse those here.
 static int ctp_front_addr_ok(const char * addr) {
@@ -322,19 +241,21 @@ int ctp_md_start(ctp_md_t * md) {
     if (!ctp_front_addr_ok(md->front_addr))
         return 0;
 
-    char flow[256];
-    if (ctp_flow_path(flow, sizeof(flow), "ctp_md", md->broker, md->user) != 0) {
+    char flow_path[256];
+    struct ctp_flow * flow = ctp_flow_acquire("ctp_md", md->broker, md->user, flow_path, sizeof(flow_path));
+    if (flow == NULL) {
         log_error("ctp_md_start | flow path not ready, abort");
         return 0;
     }
 
     log_debug("ctp_md_start | init Spi/Api | flow path %s | mode %s",
-        flow, md->production_mode ? "production" : "eval");
+        flow_path, md->production_mode ? "production" : "eval");
 
 	ctp_stdio_init();
-	CThostFtdcMdApi * pMdUserApi = create_md_api(md->md_lib, flow, md->production_mode);   // 创建行情实例
+	CThostFtdcMdApi * pMdUserApi = create_md_api(md->md_lib, flow_path, md->production_mode);   // 创建行情实例
 	if (pMdUserApi == NULL) {
 		log_error("ctp_md_start | CreateFtdcMdApi failed");
+		ctp_flow_release(flow);
 		return 0;
 	}
 
@@ -348,6 +269,7 @@ int ctp_md_start(ctp_md_t * md) {
 	
 	md->_spi = (void *)pMdUserSpi;
 	md->_api = (void *)(pMdUserSpi->g_pMdUserApi);
+	md->_flow = (void *)flow;
 
 	_api(md)->Init();
 
@@ -366,6 +288,10 @@ int ctp_md_stop(ctp_md_t * md) {
         // Delete Spi
         delete _spi(md);
         md->_spi = NULL;
+    }
+    if( md->_flow ) {
+        ctp_flow_release((struct ctp_flow *)md->_flow);
+        md->_flow = NULL;
     }
 
     // Release() has returned, so no callback can queue anything more; what is
@@ -395,6 +321,7 @@ ctp_md_t * ctp_md_init(ctp_md_t * md, const char front_addr[], const char broker
 
     md->_api = NULL;
     md->_spi = NULL;
+    md->_flow = NULL;
 
 	md->state = CTPC_MD_DISCONNECTED;
 	md->production_mode = true;
@@ -444,6 +371,7 @@ ctp_trader_t * ctp_trader_init(
     ctp_copy_field(trader->auth_code, sizeof(trader->auth_code), auth_code, "auth_code");
     trader->production_mode = true;
     trader->trader_lib[0] = '\0';
+    trader->_flow = NULL;
 
 	return trader;
 }
@@ -460,18 +388,20 @@ int ctp_trader_start(ctp_trader_t * trader) {
     trader->front_id = 0;
     trader->session_id = 0;
 
-    char flow[256];
-    if (ctp_flow_path(flow, sizeof(flow), "ctp_trader", trader->broker, trader->user) != 0) {
+    char flow_path[256];
+    struct ctp_flow * flow = ctp_flow_acquire("ctp_trader", trader->broker, trader->user, flow_path, sizeof(flow_path));
+    if (flow == NULL) {
         log_error("ctp_trader_start | flow path not ready, abort");
         return 0;
     }
     log_debug("ctp_trader_start | flow path %s | mode %s",
-        flow, trader->production_mode ? "production" : "eval");
+        flow_path, trader->production_mode ? "production" : "eval");
 
     ctp_stdio_init();
-    CThostFtdcTraderApi * pTradeUserApi = create_trader_api(trader->trader_lib, flow, trader->production_mode); // 创建交易实例
+    CThostFtdcTraderApi * pTradeUserApi = create_trader_api(trader->trader_lib, flow_path, trader->production_mode); // 创建交易实例
     if (pTradeUserApi == NULL) {
         log_error("ctp_trader_start | CreateFtdcTraderApi failed");
+        ctp_flow_release(flow);
         return 0;
     }
 	CustomTradeSpi *pTradeSpi = new CustomTradeSpi;               // 创建交易回调实例
@@ -479,6 +409,7 @@ int ctp_trader_start(ctp_trader_t * trader) {
     pTradeSpi->_trader = trader;
     trader->_spi = (void *)pTradeSpi;
     trader->_api = (void *)pTradeUserApi;
+    trader->_flow = (void *)flow;
 	pTradeUserApi->RegisterSpi(pTradeSpi);                      // 注册事件类
 	pTradeUserApi->SubscribePublicTopic(THOST_TERT_RESTART);    // 订阅公共流
 	pTradeUserApi->SubscribePrivateTopic(THOST_TERT_RESTART);   // 订阅私有流
@@ -498,6 +429,10 @@ int ctp_trader_stop(ctp_trader_t * trader) {
     if(trader->_spi) {
         delete _spi(trader);
         trader->_spi = NULL;
+    }
+    if(trader->_flow) {
+        ctp_flow_release((struct ctp_flow *)trader->_flow);
+        trader->_flow = NULL;
     }
     // Release() has returned, so no callback can queue anything more; what is
     // left belongs to the session that just ended.

@@ -191,7 +191,20 @@ make CTP_VER=ctp-6.7.13-macos test
 ```
 
 macOS 上已知的差异只有两处：CTP SDK 的输出改道不做（等同 `CTPC_OUTPUT=keep`），
-以及 flow 文件目录用 `$TMPDIR`（macOS 没有 `/dev/shm`，可用 `CTPC_FLOW_DIR` 覆盖）。
+以及 flow 文件根目录默认用 `$TMPDIR`（macOS 没有 `/dev/shm`，均可用 `CTPC_FLOW_DIR` 覆盖）。
+
+### Flow 文件目录与同账号多进程
+
+CTP 交易侧固定使用 `THOST_TERT_RESTART`，行情和交易实例在 `start()` 时各自独占一个子目录：
+
+```text
+<CTPC_FLOW_DIR 或默认根目录>/<ctp_md|ctp_trader>/<broker>/<user>/<pid>-<seq>/
+```
+
+- 默认根目录：Linux 为 `/dev/shm`，macOS 为 `$TMPDIR`（兜底 `/tmp`）；`CTPC_FLOW_DIR` 可覆盖根目录（须为绝对路径，不建议指向 NFS）。
+- 本机多进程或同进程多实例共用同一账号时无需手动分配不同的 `CTPC_FLOW_DIR`，不会互相写坏 `.con` 文件。
+- 每个实例目录通过 `.lock` 的 `flock` 标记存活：正常 `stop()` 后自动清理 `*.con`、`.lock` 及叶子目录；异常崩溃（如 `SIGKILL`）遗留的目录会在下次 `start()` 时按 `flock` 自动回收。
+- 同账号多进程同时在线仍受期货公司柜台约束（最大并发会话数、跨进程查询频控 ErrorID 90，以及多写端持仓竞态；辅助/查询/监听进程建议开启 `query_only = true`）。
 
 构建输出在 `build/<CTP_VER>/`：`libctpc.so`/`libctpc.dylib`、与它配套生成的 `cdefs.lua`，
 以及复制过来的 CTP 动态库。编译期固定一个 SDK 版本，安装后的目录布局按 `provider` 分层：

@@ -390,6 +390,22 @@ do
     ffi.C.unsetenv("CTPC_FLOW_DIR")
     t.eq(ok_start, nil, "oversized CTPC_FLOW_DIR refuses start")
     t.eq(err_start, "ctp_trader_start failed", "oversized CTPC_FLOW_DIR error")
+
+    -- failed SDK load after flow acquire must release the per-instance flow dir
+    local tmp_flow = string.format("/tmp/ctpc_lua_flow_%d", os.time())
+    os.execute("mkdir -p " .. tmp_flow)
+    ffi.C.setenv("CTPC_FLOW_DIR", tmp_flow, 1)
+    local bad_tr = C.ctp_trader_init(nil, "tcp://127.0.0.1:1", "9999", "flowfail", "p", "", "")
+    ffi.copy(bad_tr.trader_lib, "/nonexistent/libthosttraderapi_se.so")
+    local rc_bad = C.ctp_trader_start(bad_tr)
+    ffi.C.unsetenv("CTPC_FLOW_DIR")
+    t.eq(rc_bad, 0, "failed SDK load returns 0 from ctp_trader_start")
+    t.eq(bad_tr._flow == nil, true, "failed SDK load leaves _flow NULL")
+    local ls = io.popen("ls -A " .. tmp_flow .. "/ctp_trader/9999/flowfail 2>/dev/null")
+    local leftover = ls and ls:read("*a") or ""
+    if ls then ls:close() end
+    t.eq(leftover, "", "failed SDK load leaves no per-instance flow subdir")
+    os.execute("rm -rf " .. tmp_flow)
 end
 
 t.done()

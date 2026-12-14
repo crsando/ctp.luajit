@@ -105,8 +105,8 @@ lib/<CTP_VER>/                         CTP SDK
   RELRO 是 ELF 专有）、SDK 链接方式（`-l` / `-framework`）。
 - SDK 按平台各放一个 `lib/<CTP_VER>/` 目录，私有安装目录的设计（2.3）不变；混用会直接
   报错，不会悄悄链接错库。
-- 源码只有两处平台分支：`ctpc.cpp` 的 flow 文件根目录（`$TMPDIR` / `/dev/shm`，可用
-  `CTPC_FLOW_DIR` 覆盖）和 `ctp_stdio.c` 的 Mach-O 降级。
+- 源码只有两处平台分支：`src/flow.c` 的 flow 文件根目录（`$TMPDIR` / `/dev/shm`，可用
+  `CTPC_FLOW_DIR` 覆盖）和 `src/ctp_stdio.c` 的 Mach-O 降级。
 - Lua 侧按 `ffi.os` 选 `libctpc.so` / `libctpc.dylib`。
 - GBK 转换统一在 `cast_rsp`（`lua/ctp/init.lua`）做一次：回报里的文本字段（字段名以
   Name/Msg/Content/Memo/Remark 结尾，外加 Message、RetInfo、UserEventInfo）转成
@@ -120,7 +120,24 @@ lib/<CTP_VER>/                         CTP SDK
   生成器遇到会明确失败。下载、签名与验证见 [docs/macos-sdk.md](docs/macos-sdk.md)，
   完整清单见 [docs/platform-portability.md](docs/platform-portability.md)。
 
-## 3. 已知问题
+### 2.8 Flow 目录按实例隔离与自动回收（`THOST_TERT_RESTART`） ✅
+
+- 交易侧固定使用 `THOST_TERT_RESTART`（每次启动重放当日流，不依赖本地 `.con` 断点续传），
+  行情与交易实例的 flow 目录由 [`src/flow.c`](src/flow.c) 统一管理，每次 `start()` 分配独立目录：
+  `<base>/<ctp_md|ctp_trader>/<broker>/<user>/<pid>-<seq>/`（`CTPC_FLOW_DIR` 覆盖 `<base>`，
+  默认 Linux `/dev/shm`、macOS `$TMPDIR`）。
+- 零竞态创建与存活锁：先创建 `.tmp-<pid>-<seq>`，在其中以 `O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW`
+  建 `.lock` 并获取非阻塞独占 `flock(LOCK_EX | LOCK_NB)`，持锁后再 `rename` 为 `<pid>-<seq>`。
+  `flock` 绑定在 open file description 上，Linux 与 macOS 行为一致，同时支持跨进程与同进程多实例互斥，
+  且 `O_CLOEXEC` 避免 Linux 穿透式 `popen` 子进程继承锁描述符。
+- 清理与崩溃回收：`stop()` 在 `Release()` 返回后仅删除该目录内 `*.con`、`.lock` 并 `rmdir`
+  （不递归删除无关文件）；启动失败时立即释放。若进程异常崩溃（如 `SIGKILL`），内核自动释放 `flock`，
+  后续任意实例 `start()` 时对同级 `<digits>-<digits>` 子目录尝试非阻塞 `flock`，拿到锁并核对 inode
+  一致后安全回收，防止 `/dev/shm` 或 `$TMPDIR` 长期堆积。
+- 边界说明：路径最终长度仍受限于 256 字节（含末尾 `/` 与 `\0`，满足 CTP SDK 内部缓冲限制）；
+  不建议将 `CTPC_FLOW_DIR` 指向 NFS；同账号多进程仍受柜台并发会话上限、查询频控与多写端持仓竞态约束。
+
+## 3. 已知问题与待处理清单
 
 编号沿用审阅时的编号，便于对照。
 
@@ -151,22 +168,28 @@ lib/<CTP_VER>/                         CTP SDK
 - ✅ 行情断线重连后不重新订阅。
 - ✅ 行情心跳警告把状态置为断开。
 - ✅ 订阅回报中的合约指针可能为 NULL。
-- ✅ `ctp_md_stop` 不清空队列。没有 `ctp_md_free` / `ctp_trader_free`；`ctp_trader_release` 是死代码。
+- ✅ `ctp_md_stop` / `ctp_trader_stop` 清空队列，移除死代码 `ctp_trader_release`。
+- ✅ 多进程/同进程多实例同账号 `CTPC_FLOW_DIR` 冲突：见 2.8，改为按 `<pid>-<seq>` 隔离 + `flock` 存活锁与自动回收（[`src/flow.c`](src/flow.c)）。
 - ✅ 分配与空指针防护：`trader.c` / `md.c` / `CustomMdSpi.cpp` / `CustomTradeSpi.cpp` 均检查分配结果；`ctp_md_init` / `ctp_trader_init` 支持 `NULL` 并在 OOM 时返回 `NULL`；`OnRtnOrder` / `OnRtnTrade` 补上 `pField == NULL` 防护。
-- ✅ 字符串长度与边界防护：`ctpc.h` 的 `app_id` / `auth_code` 改为 `TThostFtdcAppIDType`（33 字节）/ `TThostFtdcAuthCodeType`（17 字节），消除 `reqAuthenticate` 的栈溢出风险；`ctpc.cpp` / `CustomMdSpi.cpp` / `CustomTradeSpi.cpp` 全部 `strcpy` 改为有界拷贝；`ctp_flow_path` 补上 `base` 长度检查避免 `snprintf` 越界与无符号下溢。
+- ✅ 字符串长度与边界防护：`ctpc.h` 的 `app_id` / `auth_code` 改为 `TThostFtdcAppIDType`（33 字节）/ `TThostFtdcAuthCodeType`（17 字节），消除 `reqAuthenticate` 的栈溢出风险；`ctpc.cpp` / `CustomMdSpi.cpp` / `CustomTradeSpi.cpp` 全部 `strcpy` 改为有界拷贝；`flow.c` 保持 `base` 与完整路径长度检查避免越界。
 - ✅ `ctp_stdio.c` 平台分支修复：非 x86-64 glibc 且非 macOS 平台改为 `#elif defined(CTP_STDIO_SUPPORTED)` + `keep` 降级，避免引用未定义的 `ctp_libraries` 导致编译失败。
 - ✅ macOS `make install` 改为复制 `build/` 下已完成 ad-hoc 签名的 framework（`$(BUILD_CTP_LIBS)`），避免安装原始未签名副本。
-- `hook_write`：进程关闭 fd 1/2 后，socket 复用该编号时 SDK 的写会被吞进日志。
-- 回报一侧（`CUSTOM_ON` 列表）也改为生成，覆盖全部 `OnRsp*` / `OnRtn*`。
-- `ctp_trader_t.password` / `front_id` / `session_id` / `state` 的跨线程读写同步，以及 `Release()` 前调用 `RegisterSpi(NULL)` 的兼容性核查。
+- [ ] **补齐 `ctp_md_free` / `ctp_trader_free` 与 Lua `ffi.gc`**：目前只实现了 `msgq_delete`，`new_collector` / `new_trader` 分配的 C 结构体与 `msgq` 尚未释放（高频创建或服务重启场景会泄漏）。
+- [ ] **C 层跨线程同步与 `Release()` 顺序**：`ctp_trader_t.password`（Lua 改密写与 SPI 重连读）、`state` / `front_id` / `session_id` 的原子/加锁同步（以及 `Trader:session_info()` 改读 Lua `self.session`），核查 `Release()` 前调用 `RegisterSpi(NULL)` 的 SDK 兼容性。
+- [ ] **`hook_write` fd 复用问题**：进程关闭 fd 1/2 后，socket 复用该编号时 SDK 的写会被吞进日志。
+- [ ] **回报侧代码生成**：将 `CUSTOM_ON` 列表也改为由 `tools/gen.lua` 生成，覆盖全部 `OnRsp*` / `OnRtn*`。
 
-### Lua 层与模板
+### Lua 层、模板与示例
 
 - ✅ 回调容错与边界：`trader` 模板 `on_idle` 已用 `pcall` 隔离单条消息异常；`collector` 的 `on_tick` 已记录错误日志，且 `OnRtnDepthMarketData` 补上 `rsp.field == nil` 防护。
 - ✅ FFI 与订单簿边界修复：`totable` 使用 `strnlen` 按字段定长上限读取字符串；`new_collector` / `new_trader` 先校验参数并解析 provider 库再分配 C 对象；`subscribe({})` / `unsubscribe({})` 返回 `CTPC_E_INVALID`；`Trader:order_insert` 校验 `symbol`/`price`/`volume`/`flag`，`Trader:stop` 清理 `session` 与 `pending_passwords`；`ctp.gbk` 输出缓冲扩大为 `n * 3` 覆盖 GB18030 单字节 `0x80` 扩为 3 字节 UTF-8；`ctp.order_book` 中 `OSS_CancelRejected` 不再掩盖同条回报携带的终态 `OrderStatus`，并在进入终态时清理 `pending_cancels`。
-- 每个 tick 都 `totable` 全部字段。✅ GBK 已统一在 `cast_rsp` 转换（原来只在两处）。
-- 模板仍在 require 时产生副作用，不能注入 fake trader（目前测试靠替换实例方法）。
-- 待评估：`trader` 模板 `stop_trader()` / `OnFrontDisconnected` 的状态切换与 `query:abort_inflight` 顺序、排队查询与 `query.timer` 清理；`order:trade` 超时撤单失败或断线期间超时的兜底策略。
+- ✅ GBK 统一在 `cast_rsp` 转换。
+- [ ] **`trader` 模板 `stop_trader()` / `OnFrontDisconnected` 清理顺序**：`stop_trader()` 应先 `set_state("stopped")`、`query.timer:stop()`、`trader:stop()`，再中止队列中**全部**待处理查询（当前先 `abort_inflight` 会触发 `process()` 启动定时器，且排队查询需干等 10s 超时）；`OnFrontDisconnected` 同理应先切状态再 abort；`S.quit()` 需关闭 `query.timer`。
+- [ ] **`order:trade` 超时撤单兜底**：超时回调发 `cancel` 失败、被拒或断线时等待协程可能永久挂起，需增加失败/二次超时唤醒机制。
+- [ ] **`trader` 模板 `instruments` 缓存跨交易日未清理**：`S._book:on_login` 切日返回 `true` 时应同步清空 `instruments` 缓存。
+- [ ] **模板扩展点与可测试性**：`ctp.templates.trader` 仍在 require 时产生副作用且缺少正式事件钩子（如 `on_rtn_trade` / `on_login`、自定义报单字段入口），导致 `examples/follow/{source,follower}.lua` 需 monkey-patch `S._book`。
+- [ ] **热路径优化（低优先级）**：每个 tick 都 `totable` 全部字段，若后续高频场景成为瓶颈可按需惰性读取。
+- [ ] **示例与仓库杂项**：`examples/pos.lua` 补上 `service.call("trader", "start")` 返回值检查；清理或忽略根目录未跟踪的临时数据文件 `ctp_tick_20261104_am.csv`。
 
 ### 应用层
 
@@ -187,7 +210,7 @@ lib/<CTP_VER>/                         CTP SDK
 
 `make test`：
 
-- `test-c`：`ctp_rsp_t` 布局与释放、行情队列 `msgq`（均以 ASan/UBSan/LSan 编译）、
+- `test-c`：`ctp_rsp_t` 布局与释放、行情队列 `msgq`、flow 目录按实例隔离与崩溃回收 `flow_test`（均以 ASan/UBSan/LSan 编译）、
   CTP 输出改道（假 SDK + 真实 SDK）。
 - `test-gen`：头文件中的 `ReqXxx` 数量与 libctpc.so 导出的包装数量一致（独立于生成器统计）。
 - `test-lua`：绑定层（常量、struct 填充/转换、长度检查、默认字段、未启动时的错误码），

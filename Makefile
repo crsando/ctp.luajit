@@ -379,9 +379,10 @@ SDK_SLOTS = $$(readelf -rW $(1) | awk '$$3 ~ /GLOB_DAT|JUMP_SLOT|R_X86_64_64/ &&
 
 test: test-c test-gen test-lua
 
-test-c: $(TEST_DIR)/ctp_rsp_test $(TEST_DIR)/msgq_test $(STDIO_TESTS)
+test-c: $(TEST_DIR)/ctp_rsp_test $(TEST_DIR)/msgq_test $(TEST_DIR)/flow_test $(STDIO_TESTS)
 	$(TEST_ENV) UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 $(TEST_DIR)/ctp_rsp_test
 	$(TEST_ENV) UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 $(TEST_DIR)/msgq_test
+	$(TEST_ENV) UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 $(TEST_DIR)/flow_test
 ifeq ($(PLATFORM),linux)
 	@set -e; for lib in norelro relro; do for bind in lazy now; do \
 		$(TEST_ENV) $(TEST_DIR)/ctp_stdio_test $(TEST_DIR)/libfakectp_$$lib.so $$bind; \
@@ -426,6 +427,10 @@ $(TEST_DIR)/ctp_rsp_test: tests/c/ctp_rsp_test.c $(SRC_DIR)/trader.c $(SRC_DIR)/
 $(TEST_DIR)/msgq_test: tests/c/msgq_test.c $(SRC_DIR)/msgq.c $(SRC_DIR)/md.c $(SRC_DIR)/trader.c $(SRC_DIR)/log.c $(GEN_H) | $(TEST_DIR)
 	$(CC) $(ALL_CPPFLAGS) -std=gnu11 $(WARN_FLAGS) $(LOG_CFLAGS) -O1 -g -fno-omit-frame-pointer \
 		-fsanitize=address,undefined -o $@ $(filter %.c,$^) $(PLATFORM_LDLIBS)
+
+$(TEST_DIR)/flow_test: tests/c/flow_test.c $(SRC_DIR)/flow.c $(SRC_DIR)/log.c | $(TEST_DIR)
+	$(CC) $(ALL_CPPFLAGS) -std=gnu11 $(WARN_FLAGS) $(LOG_CFLAGS) -O1 -g -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -o $@ $(filter %.c,$^)
 
 $(TEST_DIR)/ctp_stdio_test: tests/c/ctp_stdio_test.c $(SRC_DIR)/ctp_stdio.c $(SRC_DIR)/log.c | $(TEST_DIR)
 	$(CC) $(ALL_CPPFLAGS) -std=gnu11 $(WARN_FLAGS) -g -o $@ $^ -ldl -lpthread

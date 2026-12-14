@@ -54,6 +54,7 @@ typedef struct {
 
     void * _spi;
     void * _api;
+    void * _flow; // per-instance flow directory handle (src/flow.h)
 
     struct msgq * mq; // messages for Lua: events and ticks, in arrival order
 
@@ -132,6 +133,7 @@ typedef struct _ctp_trader_t {
     // class pointer
     void * _spi;
     void * _api;
+    void * _flow; // per-instance flow directory handle (src/flow.h)
 
     int req_id; // last request id; incremented atomically by every ctp_trader_ReqXxx
 
