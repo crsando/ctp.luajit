@@ -1,4 +1,4 @@
--- 把 collector 转发的 tick 写入 QuestDB：tick 表 ctp_tick、日表 ctp_daily。
+-- 把 collector 转发的 tick 写入 QuestDB：tick 表 ctp_tick、日表 ctp_daily、合约表 ctp_instrument。
 -- on_tick 把每个 tick 整理成一行放进待发队列；flush 时把整批写进 buffer、提交，
 -- 同一批的 insert_at 都是这次 flush 的时间。不做过滤，清洗放到下游。
 -- 设计说明见 db_writer.md；建表语句在 ctp_tables.sql，需在第一次写入前执行。
@@ -10,6 +10,7 @@ local config = service.config or {}
 local QUESTDB_CONF = config.questdb_conf or "http::addr=192.168.5.18:9000;"
 local TICK_TABLE = config.tick_table or "ctp_tick"
 local DAILY_TABLE = config.daily_table or "ctp_daily"
+local INSTRUMENT_TABLE = config.instrument_table or "ctp_instrument"
 local BATCH_SIZE = config.batch_size or 1000
 local FLUSH_INTERVAL_MS = config.flush_interval_ms or 1000
 local DAILY_INTERVAL_MS = config.daily_interval_ms or 300000
@@ -21,8 +22,9 @@ local sender = assert(qdb.sender { conf = QUESTDB_CONF })
 local buffer = assert(sender:buffer())
 local errors = 0
 
-local rows = {}         -- 待发的 tick 行，见 to_row
-local daily_rows = {}   -- 待发的日表行，见 to_daily
+local rows = {}            -- 待发的 tick 行，见 to_row
+local daily_rows = {}      -- 待发的日表行，见 to_daily
+local instrument_rows = {} -- 待发的合约表行，见 rules.instrument_row
 local trading_day = nil -- 行情登录返回的交易日，entry.lua 的 start_all 设置
 local exchanges = {}    -- symbol -> ExchangeID，行情前置不填，由 entry.lua 给
 local latest = {}       -- symbol -> { tick, ts }：本交易日最后一笔，写日表用
@@ -78,6 +80,10 @@ local function int_column(name, v)
     if v then assert(buffer:int64(name, v)) end
 end
 
+local function symbol_column(name, v)
+    if v and v ~= "" then assert(buffer:symbol(name, v)) end
+end
+
 local function write_tick(r, insert_at)
     assert(buffer:table(TICK_TABLE))
     assert(buffer:symbol("symbol", r.symbol))
@@ -109,28 +115,57 @@ local function write_daily(d)
     assert(buffer:at(us(d.ts)))
 end
 
+local function write_instrument(r, updated_at)
+    assert(buffer:table(INSTRUMENT_TABLE))
+    -- ILP 要求所有 SYMBOL 列必须在普通字段列之前写入
+    assert(buffer:symbol("symbol", r.symbol))
+    symbol_column("exchange_id", r.exchange_id)
+    symbol_column("product_id", r.product_id)
+    symbol_column("product_class", r.product_class)
+    symbol_column("open_date", r.open_date)
+    symbol_column("expire_date", r.expire_date)
+    symbol_column("position_date_type", r.position_date_type)
+    symbol_column("trading_day", r.trading_day)
+    symbol_column("source", r.source)
+    if r.instrument_name then assert(buffer:string("instrument_name", r.instrument_name)) end
+    int_column("volume_multiple", r.volume_multiple)
+    assert(buffer:double("price_tick", r.price_tick))
+    assert(buffer:double("long_margin_ratio", r.long_margin_ratio))
+    assert(buffer:double("short_margin_ratio", r.short_margin_ratio))
+    assert(buffer:bool("is_trading", r.is_trading))
+    int_column("max_limit_order_volume", r.max_limit_order_volume)
+    int_column("max_market_order_volume", r.max_market_order_volume)
+    assert(buffer:timestamp_us("updated_at", updated_at))
+    assert(buffer:at(us(r.ts)))
+end
+
 -- 把待发的行写进 buffer 并提交。一行写到一半出错时 buffer 无法撤销半行，
 -- 整批丢掉；HTTP 在客户端内部已经重试过，提交仍然失败也丢掉这一批，内存不无限增长。
 local function flush()
-    local n, nd = #rows, #daily_rows
-    if n == 0 and nd == 0 then return end
-    local batch, daily = rows, daily_rows
-    rows, daily_rows = {}, {}
+    local n, nd, ni = #rows, #daily_rows, #instrument_rows
+    if n == 0 and nd == 0 and ni == 0 then return true end
+    local batch, daily, insts = rows, daily_rows, instrument_rows
+    rows, daily_rows, instrument_rows = {}, {}, {}
 
     local insert_at = us(now_us())
+    local total = n + nd + ni
     local ok, err = pcall(function ()
         for i = 1, n do write_tick(batch[i], insert_at) end
         for i = 1, nd do write_daily(daily[i]) end
+        for i = 1, ni do write_instrument(insts[i], insert_at) end
     end)
     if not ok then
         buffer:clear()
-        return log_error(string.format("write failed, %d rows dropped", n + nd), err)
+        log_error(string.format("write failed, %d rows dropped", total), err)
+        return false
     end
     ok, err = buffer:flush()
     if not ok then
         buffer:clear()
-        service.log.error("db_writer | flush failed, %d rows dropped: %s", n + nd, tostring(err))
+        service.log.error("db_writer | flush failed, %d rows dropped: %s", total, tostring(err))
+        return false
     end
+    return true
 end
 
 -- 收到过 tick 的合约，把最后一笔排进日表行，按 (ts, symbol) upsert
@@ -188,6 +223,28 @@ end
 function S.set_exchanges(map)
     exchanges = map or {}
     return true
+end
+
+-- 批量写入合约元信息到 ctp_instrument（按 (ts, symbol) upsert），写完立即 flush
+function S.write_instruments(instruments, source, day)
+    if type(instruments) ~= "table" or #instruments == 0 then return 0 end
+    local effective_day = (day and day ~= "") and day or trading_day
+    local ts_us = rules.day_ts_us(effective_day) or rules.today_ts_us(now_us())
+    local count = 0
+    for i = 1, #instruments do
+        local row = rules.instrument_row(instruments[i], effective_day, source, ts_us)
+        if row then
+            instrument_rows[#instrument_rows + 1] = row
+            count = count + 1
+        end
+    end
+    if count == 0 then return 0 end
+    if flush() then
+        service.log.info("db_writer | wrote %d instruments (day=%s source=%s)",
+            count, tostring(effective_day or ""), tostring(source or ""))
+        return count
+    end
+    return 0
 end
 
 -- 把日表和待发的行都写出去（entry.lua 的 stop_all 调用）

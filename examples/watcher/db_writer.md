@@ -1,9 +1,10 @@
 # 行情入库设计
 
-watcher 把行情写进 QuestDB 的两张表：
+watcher 把行情与合约元信息写进 QuestDB 的三张表：
 
 - `ctp_tick`：每个 tick 一行，只存一档，字段以 `examples/tick.lua` 的输出为准；
-- `ctp_daily`：每个合约每个交易日一行，存当天不变或只关心最终值的字段。
+- `ctp_daily`：每个合约每个交易日一行，存当天不变或只关心最终值的字段；
+- `ctp_instrument`：每个期货合约每个交易日一行，由盘前 `query_instrument` 写入，存乘数、最小变动价位、基准保证金率与上市/到期日等元信息。
 
 建表语句在 [`ctp_tables.sql`](ctp_tables.sql)，第一次写入前执行。不依赖 ILP 自动建表：
 自动建表推断不出 `SYMBOL` 容量和日表的 `DEDUP`。
@@ -13,6 +14,8 @@ CTP 行情 ──► collector.lua ──────────────►
              每个 tick 原样                 整理成行，攒批写进 buffer         ctp_tick
              send("on_tick", tick)          每 1000 行或 1 秒 flush 一次      ctp_daily
                                             日表每 5 分钟、stop_all、quit 时写
+CTP 交易 ──► entry.lua ──────────────────► db_writer.write_instruments ──► ctp_instrument
+             start_all 查询全市场期货合约    盘前立即 flush（按日 upsert）
 ```
 
 分工：
@@ -21,7 +24,7 @@ CTP 行情 ──► collector.lua ──────────────►
   原样 `service.send` 给 db_writer。发送失败（db_writer 已经退出）只计数、打日志。
 - **db_writer.lua** 负责整理和批量：算时间戳、处理无效值、写 buffer、攒批 flush、
   维护日表。
-- **entry.lua**（根 service）在 `start_all` 时把行情登录的交易日和合约的交易所交给
+- **entry.lua**（根 service）在 `start_all` 时把行情登录的交易日、合约交易所映射及全市场期货合约列表交给
   db_writer。
 
 **不做过滤**：没有变化的快照、订阅时柜台补发的旧快照都原样入库，清洗放到下游分析时做
@@ -145,6 +148,39 @@ JOIN ctp_daily d ON t.symbol = d.symbol AND t.trading_day = to_str(dateadd('h', 
 WHERE t.last_price >= d.upper_limit_price;
 ```
 
+## `ctp_instrument`
+
+| 列 | 类型 | 来源 | 说明 |
+| --- | --- | --- | --- |
+| `ts` | TIMESTAMP | 交易日的北京时间零点 | 指定时间戳，按年分区；与 `ctp_daily` 对齐 |
+| `symbol` | SYMBOL | `InstrumentID` | 期货合约代码 |
+| `exchange_id` | SYMBOL | `ExchangeID` | 交易所代码 |
+| `product_id` | SYMBOL | `ProductID` | 品种代码 |
+| `product_class` | SYMBOL | `ProductClass` | 单字节 ASCII 编码（`'1'` = 期货） |
+| `instrument_name` | STRING | `InstrumentName` | UTF-8 合约名称 |
+| `volume_multiple` | LONG | `VolumeMultiple` | 合约乘数 |
+| `price_tick` | DOUBLE | `PriceTick` | 最小变动价位 |
+| `long_margin_ratio` / `short_margin_ratio` | DOUBLE | `LongMarginRatio` / `ShortMarginRatio` | 仅保留 `(0, 1]` 区间值，其余（含 `0` / `DBL_MAX`）写为 NULL |
+| `open_date` / `expire_date` | SYMBOL | `OpenDate` / `ExpireDate` | 上市日 / 到期日 `YYYYMMDD` |
+| `is_trading` | BOOLEAN | `IsTrading` | 是否可交易 |
+| `max_limit_order_volume` / `max_market_order_volume` | LONG | `MaxLimitOrderVolume` / `MaxMarketOrderVolume` | 单笔最大报单手数 |
+| `position_date_type` | SYMBOL | `PositionDateType` | 今昨仓标记（`'1'` = 区分历史仓） |
+| `trading_day` | SYMBOL | 会话交易日 `YYYYMMDD` | 优先取行情登录，缺失时回退交易登录 |
+| `source` | SYMBOL | `watcher` 启动 `profile` | 如 `gtja-3` / `simnow-7x24` |
+| `updated_at` | TIMESTAMP | 本机写入时间 | 本次同步 flush 时间 |
+
+`entry.lua` 每次 `start_all`（默认 `08:45` 与 `20:45`）调完 `trader:query_instrument()` 后调用
+`db_writer.write_instruments` 并立即 `flush()`。表开启 `DEDUP UPSERT KEYS(ts, symbol)`，
+同一交易日内重复重启会覆盖为最新快照。下游（如 `paperctp`）可直接查询最新可交易合约表：
+
+```sql
+SELECT symbol, exchange_id, product_id, volume_multiple, price_tick,
+       long_margin_ratio, short_margin_ratio, is_trading
+FROM ctp_instrument
+LATEST ON ts PARTITION BY symbol
+WHERE is_trading = true;
+```
+
 ## 不再保存的字段
 
 | 字段 | 原因 |
@@ -179,7 +215,7 @@ WHERE t.last_price >= d.upper_limit_price;
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `questdb_conf` | `http::addr=192.168.5.18:9000;` | questdb 连接字符串 |
-| `tick_table` / `daily_table` | `ctp_tick` / `ctp_daily` | 目标表 |
+| `tick_table` / `daily_table` / `instrument_table` | `ctp_tick` / `ctp_daily` / `ctp_instrument` | 目标表 |
 | `batch_size` | `1000` | buffer 达到多少行立即 flush |
 | `flush_interval_ms` | `1000` | 定时 flush 间隔；buffer 为空时不发请求 |
 | `daily_interval_ms` | `300000` | 日表定时写入的间隔 |

@@ -71,4 +71,84 @@ do
     end
 end
 
+-- today_ts_us: local Beijing midnight fallback
+do
+    -- 2026-11-03 08:45:00 +08:00 -> 2026-11-03 00:00:00 +08:00
+    t.eq(rules.today_ts_us(1793635200000000 + 8 * 3600 * 1000000 + 45 * 60 * 1000000),
+        1793635200000000, "today_ts_us morning")
+    -- 2026-11-02 23:05:00 +08:00 -> 2026-11-02 00:00:00 +08:00
+    t.eq(rules.today_ts_us(1793631900000000), 1793635200000000 - 86400 * 1000000, "today_ts_us night")
+end
+
+-- instrument rules: margin_ratio, trim, char_code, instrument_row
+do
+    t.eq(rules.margin_ratio(0.12), 0.12, "margin valid")
+    t.eq(rules.margin_ratio(1), 1, "margin 1 valid")
+    t.eq(isnan(rules.margin_ratio(0)), true, "margin 0 invalid")
+    t.eq(isnan(rules.margin_ratio(-0.1)), true, "margin negative invalid")
+    t.eq(isnan(rules.margin_ratio(1.01)), true, "margin > 1 invalid")
+    t.eq(isnan(rules.margin_ratio(DBL_MAX)), true, "margin DBL_MAX invalid")
+    t.eq(isnan(rules.margin_ratio(0 / 0)), true, "margin NaN invalid")
+
+    t.eq(rules.trim("  rb2701 \r\n "), "rb2701", "trim whitespace and newline")
+    t.eq(rules.trim("a\nb"), "a b", "trim inner newline")
+    t.eq(rules.trim("   "), nil, "trim blank -> nil")
+    t.eq(rules.trim(nil), nil, "trim nil -> nil")
+
+    t.eq(rules.char_code(49), "1", "char_code ascii int")
+    t.eq(rules.char_code("1"), "1", "char_code string")
+    t.eq(rules.char_code(0), nil, "char_code NUL -> nil")
+    t.eq(rules.char_code(""), nil, "char_code empty -> nil")
+
+    local ts = rules.day_ts_us("20261214")
+    local row = rules.instrument_row({
+        InstrumentID = "IM2703",
+        ExchangeID = "CFFEX",
+        ProductID = "IM",
+        ProductClass = 49,
+        InstrumentName = "中证1000股指2703",
+        VolumeMultiple = 200,
+        PriceTick = 0.2,
+        LongMarginRatio = 0.12,
+        ShortMarginRatio = DBL_MAX,
+        OpenDate = "20260720",
+        ExpireDate = "20270319",
+        IsTrading = 1,
+        MaxLimitOrderVolume = 20,
+        MaxMarketOrderVolume = 10,
+        PositionDateType = 49,
+    }, "20261214", "gtja-3", ts)
+    t.eq(row.ts, ts, "inst ts")
+    t.eq(row.symbol, "IM2703", "inst symbol")
+    t.eq(row.exchange_id, "CFFEX", "inst exchange")
+    t.eq(row.product_id, "IM", "inst product")
+    t.eq(row.product_class, "1", "inst product_class")
+    t.eq(row.instrument_name, "中证1000股指2703", "inst name")
+    t.eq(row.volume_multiple, 200, "inst mult")
+    t.eq(row.price_tick, 0.2, "inst tick")
+    t.eq(row.long_margin_ratio, 0.12, "inst long margin")
+    t.eq(isnan(row.short_margin_ratio), true, "inst short margin DBL_MAX -> NaN")
+    t.eq(row.open_date, "20260720", "inst open_date")
+    t.eq(row.expire_date, "20270319", "inst expire_date")
+    t.eq(row.is_trading, true, "inst is_trading 1 -> true")
+    t.eq(row.max_limit_order_volume, 20, "inst max limit vol")
+    t.eq(row.max_market_order_volume, 10, "inst max market vol")
+    t.eq(row.position_date_type, "1", "inst pos date type")
+    t.eq(row.trading_day, "20261214", "inst trading_day")
+    t.eq(row.source, "gtja-3", "inst source")
+
+    local inactive = rules.instrument_row({
+        InstrumentID = "rb2501",
+        IsTrading = 0,
+        VolumeMultiple = -1,
+        PriceTick = 0,
+    }, "20261214", "gtja-3", ts)
+    t.eq(inactive.is_trading, false, "inst is_trading 0 -> false")
+    t.eq(inactive.volume_multiple, nil, "inst negative mult -> nil")
+    t.eq(isnan(inactive.price_tick), true, "inst zero tick -> NaN")
+
+    t.eq(rules.instrument_row({ InstrumentID = "  " }, "20261214", "gtja-3", ts), nil, "blank symbol skipped")
+    t.eq(rules.instrument_row(nil, "20261214", "gtja-3", ts), nil, "nil entry skipped")
+end
+
 t.done()

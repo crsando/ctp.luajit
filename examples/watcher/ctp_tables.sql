@@ -35,3 +35,27 @@ CREATE TABLE IF NOT EXISTS ctp_daily (
     updated_at TIMESTAMP             -- 这一行取自哪一笔 tick（交易所时间）
 ) TIMESTAMP(ts) PARTITION BY YEAR WAL
 DEDUP UPSERT KEYS(ts, symbol);
+
+-- 合约元信息表：每个合约每个交易日一行，重复写入按 (ts, symbol) 覆盖为最新。
+CREATE TABLE IF NOT EXISTS ctp_instrument (
+    ts TIMESTAMP,                    -- 交易日的北京时间零点（与 ctp_daily 一致）
+    symbol SYMBOL CAPACITY 4096,
+    exchange_id SYMBOL,
+    product_id SYMBOL,
+    product_class SYMBOL,            -- '1'=Futures
+    instrument_name STRING,
+    volume_multiple LONG,
+    price_tick DOUBLE,
+    long_margin_ratio DOUBLE,        -- 0 < r <= 1，无效/缺失为 NULL
+    short_margin_ratio DOUBLE,       -- 0 < r <= 1，无效/缺失为 NULL
+    open_date SYMBOL,                -- 上市日 YYYYMMDD
+    expire_date SYMBOL,              -- 到期日 YYYYMMDD
+    is_trading BOOLEAN,
+    max_limit_order_volume LONG,
+    max_market_order_volume LONG,
+    position_date_type SYMBOL,       -- '1'=UseHistory
+    trading_day SYMBOL,
+    source SYMBOL,                   -- 数据来源 profile（如 gtja-3 / simnow-7x24）
+    updated_at TIMESTAMP             -- 本次同步写入时间
+) TIMESTAMP(ts) PARTITION BY YEAR WAL
+DEDUP UPSERT KEYS(ts, symbol);

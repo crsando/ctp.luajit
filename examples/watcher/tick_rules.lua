@@ -29,6 +29,32 @@ function M.int(v)
     return nil
 end
 
+-- 保证金率：只在 (0, 1] 区间内有效，0、负数和 DBL_MAX 都存为 NULL
+function M.margin_ratio(v)
+    if type(v) == "number" and v > 0 and v <= 1 then return v end
+    return NaN
+end
+
+-- 去首尾空白并压缩换行；空串返回 nil
+function M.trim(v)
+    if type(v) ~= "string" then return nil end
+    local s = v:gsub("[\r\n]+", " "):match("^%s*(.-)%s*$")
+    if s == "" then return nil end
+    return s
+end
+
+-- CTP 单字节枚举（Lua 中常为 ASCII 码整数，如 '1' -> 49，也可能已是单字符）
+function M.char_code(v)
+    if type(v) == "number" and v >= 32 and v <= 126 and v % 1 == 0 then
+        return string.char(v)
+    end
+    if type(v) == "string" and #v > 0 then
+        local b = v:byte(1)
+        if b >= 32 and b <= 126 then return string.char(b) end
+    end
+    return nil
+end
+
 --
 -- 时间
 --
@@ -69,11 +95,17 @@ function M.exchange_ts_us(update_time, ms, now_us)
     return ((day * DAY + sec - BJ) * 1000 + ms) * 1000
 end
 
--- 交易日 YYYYMMDD 的北京时间零点（微秒），日表的指定时间戳
+-- 交易日 YYYYMMDD 的北京时间零点（微秒），日表和合约表的指定时间戳
 function M.day_ts_us(trading_day)
     local y, m, d = tostring(trading_day):match("^(%d%d%d%d)(%d%d)(%d%d)$")
     if not y then return nil end
     return (days_from_civil(tonumber(y), tonumber(m), tonumber(d)) * DAY - BJ) * 1000000
+end
+
+-- 本机北京日期的零点（微秒），仅在 trading_day 缺失时兜底
+function M.today_ts_us(now_us)
+    local bj_day = math.floor((math.floor(now_us / 1000000) + BJ) / DAY)
+    return (bj_day * DAY - BJ) * 1000000
 end
 
 --
@@ -95,5 +127,33 @@ M.DAILY = {
     { "turnover", "Turnover", "amount" },
     { "open_interest", "OpenInterest", "int" },
 }
+
+-- 合约元信息：CThostFtdcInstrumentField -> ctp_instrument 行；无有效 InstrumentID 返回 nil
+function M.instrument_row(entry, trading_day, source, ts_us)
+    if type(entry) ~= "table" then return nil end
+    local symbol = M.trim(entry.InstrumentID)
+    if not symbol then return nil end
+    local is_trading = entry.IsTrading == true or (type(entry.IsTrading) == "number" and entry.IsTrading ~= 0)
+    return {
+        ts = ts_us,
+        symbol = symbol,
+        exchange_id = M.trim(entry.ExchangeID),
+        product_id = M.trim(entry.ProductID),
+        product_class = M.char_code(entry.ProductClass),
+        open_date = M.trim(entry.OpenDate),
+        expire_date = M.trim(entry.ExpireDate),
+        position_date_type = M.char_code(entry.PositionDateType),
+        trading_day = M.trim(trading_day),
+        source = M.trim(source),
+        instrument_name = M.trim(entry.InstrumentName),
+        volume_multiple = M.int(entry.VolumeMultiple),
+        price_tick = M.price(entry.PriceTick),
+        long_margin_ratio = M.margin_ratio(entry.LongMarginRatio),
+        short_margin_ratio = M.margin_ratio(entry.ShortMarginRatio),
+        is_trading = is_trading,
+        max_limit_order_volume = M.int(entry.MaxLimitOrderVolume),
+        max_market_order_volume = M.int(entry.MaxMarketOrderVolume),
+    }
+end
 
 return M

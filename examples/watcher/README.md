@@ -13,7 +13,7 @@ CTP，查询可用期货合约，订阅行情，把每个 tick 批量写入 Ques
 entry.lua                          根 service（service.root）
     |-- ctp.templates.trader      连接交易前置，查询合约
     |-- collector.lua             连接行情前置（ctp.templates.collector），每个 tick 原样转发
-    `-- db_writer.lua             整理成行，批量写入 QuestDB：ctp_tick、ctp_daily
+    `-- db_writer.lua             整理成行，批量写入 QuestDB：ctp_tick、ctp_daily、ctp_instrument
 ```
 
 根 service 的启动流程如下：
@@ -23,7 +23,7 @@ entry.lua                          根 service（service.root）
    任一缺失则报错退出（退出码 1）。
 2. 启动 `db_writer`、`collector` 和 `trader`。
 3. 把行情登录的交易日交给 `db_writer`；等待交易 service 建立连接并查询期货合约，
-   把合约的交易所交给 `db_writer`（写日表用）。
+   把合约的交易所交给 `db_writer`（写日表用），同时将全市场期货合约元信息写入 `ctp_instrument`。
 4. 每 10 个合约一批调用行情 service 的 `subscribe`。
 5. `collector` 把每个 tick 原样发给 `db_writer`，由它整理成行、攒批写库。
 
@@ -33,7 +33,7 @@ entry.lua                          根 service（service.root）
 | --- | --- |
 | [`entry.lua`](entry.lua) | 入口脚本兼根 service，可选传入账户组名；编排子 service 的生命周期、定时启停和订阅流程 |
 | [`collector.lua`](collector.lua) | 行情 service：每个 tick 原样转发给 `db_writer` |
-| [`db_writer.lua`](db_writer.lua) | 把 tick 整理成行，批量写入 QuestDB 表 `ctp_tick`、`ctp_daily`，设计见 [`db_writer.md`](db_writer.md) |
+| [`db_writer.lua`](db_writer.lua) | 把 tick 与合约元信息整理成行，批量写入 QuestDB 表 `ctp_tick`、`ctp_daily`、`ctp_instrument`，设计见 [`db_writer.md`](db_writer.md) |
 | [`tick_rules.lua`](tick_rules.lua) | 时间戳、无效值、日表列映射等纯函数；测试 [`tick_rules_test.lua`](tick_rules_test.lua) |
 | [`ctp_tables.sql`](ctp_tables.sql) | 建表语句 |
 | [`lua/ctp/templates/collector.lua`](../../lua/ctp/templates/collector.lua) | 行情模板：连接 CTP 行情前置、订阅/取消订阅、调用 `on_tick` |

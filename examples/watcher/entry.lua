@@ -8,6 +8,7 @@ local ctp = require "ctp"
 local accounts = require "ctp.accounts"
 
 local S = root
+local current_profile = nil
 
 do
     local myid = service.get_id()
@@ -24,6 +25,7 @@ function S.boot(profile)
     if not (accounts["collector"][profile] and accounts["trader"][profile]) then
         return service.quit("no collector/trader account for profile: " .. profile)
     end
+    current_profile = profile
     service.log.info("watcher | profile %s", profile)
 
     -- 每个 tick 一条消息。mailbox 满了会自动翻倍扩容，并打一条 "mailbox may overload"
@@ -51,7 +53,8 @@ end
 
 function S.start_all()
     service.call("collector", "start")
-    service.call("db_writer", "set_trading_day", service.call("collector", "trading_day"))
+    local trading_day = service.call("collector", "trading_day")
+    service.call("db_writer", "set_trading_day", trading_day)
     service.call("trader", "start")
 
     local instruments, err = service.call("trader", "query_instrument")
@@ -61,11 +64,20 @@ function S.start_all()
         return
     end
 
+    if not trading_day or trading_day == "" then
+        local st = service.call("trader", "status")
+        if st and st.trading_day and st.trading_day ~= "" then
+            trading_day = st.trading_day
+            service.call("db_writer", "set_trading_day", trading_day)
+        end
+    end
+
     local exchanges = {}
     for _, entry in ipairs(instruments) do
         exchanges[entry.InstrumentID] = entry.ExchangeID
     end
     service.call("db_writer", "set_exchanges", exchanges)
+    service.call("db_writer", "write_instruments", instruments, current_profile, trading_day)
 
     do
         local subs = {}
