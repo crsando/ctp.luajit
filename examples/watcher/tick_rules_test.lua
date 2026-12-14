@@ -142,10 +142,18 @@ do
         IsTrading = 0,
         VolumeMultiple = -1,
         PriceTick = 0,
+        MaxMarketOrderVolume = 0,
     }, "20261214", "gtja-3", ts)
     t.eq(inactive.is_trading, false, "inst is_trading 0 -> false")
     t.eq(inactive.volume_multiple, nil, "inst negative mult -> nil")
     t.eq(isnan(inactive.price_tick), true, "inst zero tick -> NaN")
+    t.eq(inactive.max_market_order_volume, 0, "inst zero max market vol kept")
+
+    local zero_mult = rules.instrument_row({
+        InstrumentID = "rb2502",
+        VolumeMultiple = 0,
+    }, "20261214", "gtja-3", ts)
+    t.eq(zero_mult.volume_multiple, nil, "inst zero mult -> nil")
 
     t.eq(rules.instrument_row({ InstrumentID = "  " }, "20261214", "gtja-3", ts), nil, "blank symbol skipped")
     t.eq(rules.instrument_row(nil, "20261214", "gtja-3", ts), nil, "nil entry skipped")

@@ -29,6 +29,13 @@ function M.int(v)
     return nil
 end
 
+-- 正整数（合约乘数等不能为 0 的整数字段）：<= 0 视为无效，存为 NULL
+function M.positive_int(v)
+    local n = M.int(v)
+    if n and n > 0 then return n end
+    return nil
+end
+
 -- 保证金率：只在 (0, 1] 区间内有效，0、负数和 DBL_MAX 都存为 NULL
 function M.margin_ratio(v)
     if type(v) == "number" and v > 0 and v <= 1 then return v end
@@ -146,7 +153,7 @@ function M.instrument_row(entry, trading_day, source, ts_us)
         trading_day = M.trim(trading_day),
         source = M.trim(source),
         instrument_name = M.trim(entry.InstrumentName),
-        volume_multiple = M.int(entry.VolumeMultiple),
+        volume_multiple = M.positive_int(entry.VolumeMultiple),
         price_tick = M.price(entry.PriceTick),
         long_margin_ratio = M.margin_ratio(entry.LongMarginRatio),
         short_margin_ratio = M.margin_ratio(entry.ShortMarginRatio),

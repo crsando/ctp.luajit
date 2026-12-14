@@ -158,27 +158,28 @@ WHERE t.last_price >= d.upper_limit_price;
 | `product_id` | SYMBOL | `ProductID` | 品种代码 |
 | `product_class` | SYMBOL | `ProductClass` | 单字节 ASCII 编码（`'1'` = 期货） |
 | `instrument_name` | STRING | `InstrumentName` | UTF-8 合约名称 |
-| `volume_multiple` | LONG | `VolumeMultiple` | 合约乘数 |
+| `volume_multiple` | LONG | `VolumeMultiple` | 合约乘数（须 `> 0`，无效或为 `0` 写为 NULL） |
 | `price_tick` | DOUBLE | `PriceTick` | 最小变动价位 |
 | `long_margin_ratio` / `short_margin_ratio` | DOUBLE | `LongMarginRatio` / `ShortMarginRatio` | 仅保留 `(0, 1]` 区间值，其余（含 `0` / `DBL_MAX`）写为 NULL |
 | `open_date` / `expire_date` | SYMBOL | `OpenDate` / `ExpireDate` | 上市日 / 到期日 `YYYYMMDD` |
 | `is_trading` | BOOLEAN | `IsTrading` | 是否可交易 |
 | `max_limit_order_volume` / `max_market_order_volume` | LONG | `MaxLimitOrderVolume` / `MaxMarketOrderVolume` | 单笔最大报单手数 |
 | `position_date_type` | SYMBOL | `PositionDateType` | 今昨仓标记（`'1'` = 区分历史仓） |
-| `trading_day` | SYMBOL | 会话交易日 `YYYYMMDD` | 优先取行情登录，缺失时回退交易登录 |
+| `trading_day` | SYMBOL | 会话交易日 `YYYYMMDD` | 优先取交易登录，缺失时回退行情登录 |
 | `source` | SYMBOL | `watcher` 启动 `profile` | 如 `gtja-3` / `simnow-7x24` |
 | `updated_at` | TIMESTAMP | 本机写入时间 | 本次同步 flush 时间 |
 
 `entry.lua` 每次 `start_all`（默认 `08:45` 与 `20:45`）调完 `trader:query_instrument()` 后调用
 `db_writer.write_instruments` 并立即 `flush()`。表开启 `DEDUP UPSERT KEYS(ts, symbol)`，
-同一交易日内重复重启会覆盖为最新快照。下游（如 `paperctp`）可直接查询最新可交易合约表：
+同一交易日内重复重启会覆盖为最新快照。下游（如 `paperctp`）查询当前交易日最新可交易合约时，
+直接按最新 `ts` 过滤（不要在全表做 `LATEST ON ts PARTITION BY symbol`，否则已退市合约的历史最后一行
+仍会被带出，且 QuestDB 中 `WHERE` 写在 `LATEST ON` 前会先过滤再取最新）：
 
 ```sql
 SELECT symbol, exchange_id, product_id, volume_multiple, price_tick,
        long_margin_ratio, short_margin_ratio, is_trading
 FROM ctp_instrument
-LATEST ON ts PARTITION BY symbol
-WHERE is_trading = true;
+WHERE ts = (SELECT max(ts) FROM ctp_instrument) AND is_trading = true;
 ```
 
 ## 不再保存的字段

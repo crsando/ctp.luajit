@@ -52,32 +52,42 @@ function S.boot(profile)
 end
 
 function S.start_all()
-    service.call("collector", "start")
-    local trading_day = service.call("collector", "trading_day")
-    service.call("db_writer", "set_trading_day", trading_day)
-    service.call("trader", "start")
+    local col_ok, col_err = service.call("collector", "start")
+    local trading_day = nil
+    if col_ok then
+        trading_day = service.call("collector", "trading_day")
+        service.call("db_writer", "set_trading_day", trading_day)
+    else
+        service.log.error("watcher | collector start failed: %s", tostring(col_err))
+    end
+    local tr_ok, tr_err = service.call("trader", "start")
+    if not tr_ok then
+        -- 周末、节假日定时启动时前置不开放
+        service.log.error("watcher | trader start failed: %s", tostring(tr_err))
+        return
+    end
 
     local instruments, err = service.call("trader", "query_instrument")
     if not instruments then
-        -- 周末、节假日定时启动时前置不开放
         service.log.error("watcher | query_instrument failed: %s", tostring(err))
         return
     end
 
-    if not trading_day or trading_day == "" then
-        local st = service.call("trader", "status")
-        if st and st.trading_day and st.trading_day ~= "" then
-            trading_day = st.trading_day
-            service.call("db_writer", "set_trading_day", trading_day)
-        end
+    local st = service.call("trader", "status")
+    local trader_day = st and st.trading_day
+    if (not trading_day or trading_day == "") and trader_day and trader_day ~= "" then
+        trading_day = trader_day
+        service.call("db_writer", "set_trading_day", trading_day)
     end
+    -- 合约元信息来自 trader，优先用 trader 登录返回的交易日，避免沿用 collector 失败前的旧值
+    local inst_day = (trader_day and trader_day ~= "") and trader_day or trading_day
 
     local exchanges = {}
     for _, entry in ipairs(instruments) do
         exchanges[entry.InstrumentID] = entry.ExchangeID
     end
     service.call("db_writer", "set_exchanges", exchanges)
-    service.call("db_writer", "write_instruments", instruments, current_profile, trading_day)
+    service.call("db_writer", "write_instruments", instruments, current_profile, inst_day)
 
     do
         local subs = {}
