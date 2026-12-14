@@ -8,7 +8,7 @@ C++ API 桥接成 C 接口，Lua 模块 `ctp`（`require "ctp"`）通过 LuaJIT 
 lua/ctp/           init.lua（FFI 绑定）、accounts.lua、templates/{collector,trader}.lua
 src/               libctpc.so：Spi 回调 → 队列 → uv_async 唤醒 Lua
 tools/gen.lua      从 CTP 头文件生成请求包装函数和 Lua 用的 cdefs.lua
-lib/<CTP_VER>/     CTP SDK（目前只带 ctp-6.7.10）
+lib/<CTP_VER>/     CTP SDK（目前自带 Linux ctp-6.7.10 与 macOS ctp-6.7.13-macos）
 tests/             C 测试、Lua 离线测试
 examples/          基于 service.lua 的示例
 ```
@@ -174,8 +174,9 @@ make help                         # 全部目标和变量，含 PLATFORM
 
 平台由 `uname -s` 自动选择，也可以写成 `PLATFORM=linux|macos`：产物分别是
 `libctpc.so`（ELF，`$ORIGIN` rpath，RELRO）和 `libctpc.dylib`（Mach-O，
-`@loader_path` rpath，`-framework` 链接 SDK）。两种 SDK 不能混用，目录里没有对应平台的库
-会直接报错停下。
+`@loader_path` rpath）；CTP SDK 均在运行时按账号 `provider` 通过 `dlopen` 动态加载，
+macOS 上 `make` 会对复制到 `build/` 的 `.framework` 做 ad-hoc 签名，`make install`
+直接安装这批已签名副本。两种 SDK 不能混用，目录里没有对应平台的库会直接报错停下。
 
 ### macOS
 

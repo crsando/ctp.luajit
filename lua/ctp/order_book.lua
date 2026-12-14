@@ -205,14 +205,23 @@ function Book:mark_submitted(key, req_id)
     return order, false
 end
 
+local function clear_terminal_indexes(self, order)
+    if order.req_id ~= nil then
+        self.by_req[order.req_id] = nil
+    end
+    for req_id, key in pairs(self.pending_cancels) do
+        if key == order.key then
+            self.pending_cancels[req_id] = nil
+        end
+    end
+end
+
 -- Record that ReqOrderInsert failed locally before reaching the front.
 function Book:mark_failed(key, reason, error_id)
     local order = self.orders[key]
     if not order then return nil, false end
     local became = transition(order, "failed", reason, error_id)
-    if became and order.req_id ~= nil then
-        self.by_req[order.req_id] = nil
-    end
+    if became then clear_terminal_indexes(self, order) end
     return order, became
 end
 
@@ -235,9 +244,7 @@ local function apply_trade(self, order, field)
     if not order.terminal and order.volume_original > 0
         and order.volume_traded_by_trades >= order.volume_original then
         local became = transition(order, "filled")
-        if became and order.req_id ~= nil then
-            self.by_req[order.req_id] = nil
-        end
+        if became then clear_terminal_indexes(self, order) end
         return became
     end
     return false
@@ -331,9 +338,7 @@ function Book:on_rtn_order(field)
     local ost = to_byte(field.OrderStatus)
     local oss = to_byte(field.OrderSubmitStatus)
 
-    if oss == OSS_CancelRejected then
-        -- Cancel rejection never changes the order's own state.
-    elseif oss == OSS_InsertRejected then
+    if oss == OSS_InsertRejected then
         -- Exchange rejection (typically OST_Canceled + OSS_InsertRejected).
         became = transition(order, "rejected", order.status_msg or "insert rejected")
     elseif ost == OST_AllTraded then
@@ -342,6 +347,8 @@ function Book:on_rtn_order(field)
         or ost == OST_PartTradedNotQueueing
         or ost == OST_NoTradeNotQueueing then
         became = transition(order, "canceled", order.status_msg)
+    elseif oss == OSS_CancelRejected then
+        -- Cancel rejection on an active order never changes its own state.
     elseif ost == OST_NoTradeQueueing
         or ost == OST_PartTradedQueueing
         or ost == OST_NotTouched
@@ -355,9 +362,7 @@ function Book:on_rtn_order(field)
         end
     end
 
-    if became and order.req_id ~= nil then
-        self.by_req[order.req_id] = nil
-    end
+    if became then clear_terminal_indexes(self, order) end
     return order, became
 end
 
@@ -408,9 +413,7 @@ function Book:on_rsp_order_insert(field, rsp_info, req_id)
     if not order then return nil, false end
 
     local became = transition(order, "rejected", reason, err_id)
-    if became and order.req_id ~= nil then
-        self.by_req[order.req_id] = nil
-    end
+    if became then clear_terminal_indexes(self, order) end
     return order, became
 end
 
@@ -435,9 +438,7 @@ function Book:on_err_rtn_order_insert(field, rsp_info)
     end
 
     local became = transition(order, "rejected", reason, err_id)
-    if became and order.req_id ~= nil then
-        self.by_req[order.req_id] = nil
-    end
+    if became then clear_terminal_indexes(self, order) end
     return order, became
 end
 

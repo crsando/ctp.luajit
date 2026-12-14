@@ -50,17 +50,18 @@ CTP 的回调在 SDK 自己的线程里执行，回调参数只在回调期间�
 
 | 回调 | `req_id` | `field` | `rsp_info` |
 | --- | --- | --- | --- |
-| `OnRspQryTradingAccount` / `QryInvestorPosition` / `QryInstrument` / `QryInstrumentMarginRate` / `QryOrder` | 请求的 req_id | 对应结构体 | 有则复制 |
+| `OnRspQryTradingAccount` / `QryInvestorPosition` / `QryInstrument` / `QryInstrumentMarginRate` / `QryOrder` / `QryTrade` / `QryDepthMarketData` | 请求的 req_id | 对应结构体 | 有则复制 |
 | `OnRspOrderInsert` / `OnRspOrderAction` | 请求的 req_id | 对应结构体 | 有则复制 |
-| `OnRspSettlementInfoConfirm` / `OnRspUserLogout` | 请求的 req_id | 对应结构体 | 有则复制 |
+| `OnErrRtnOrderInsert` / `OnErrRtnOrderAction` | `-1`，`is_last = true` | 对应结构体 | 有则复制 |
+| `OnRspSettlementInfoConfirm` / `OnRspUserLogout` / `OnRspUserPasswordUpdate` | 请求的 req_id | 对应结构体 | 有则复制 |
 | `OnRtnOrder` / `OnRtnTrade`（`ON_RSP_THEN_SEND_COMPACT`） | `-1`，`is_last = true` | 对应结构体 | 无 |
 | `OnRspError` | 请求的 req_id | 无 | 有则复制 |
-| `OnFrontDisconnected` | `-1`，`is_last = true` | 无 | 无 |
+| `OnFrontDisconnected` | `-1`，`is_last = true` | 无 | 有（`ErrorID` 为断线原因码） |
 
 登录链路同样产生消息，并更新 `state`：`OnFrontConnected`、`OnRspAuthenticate`、
 `OnRspUserLogin`、`OnRspSettlementInfoConfirm`；链路中的请求发不出时，libctpc 补发一条该步骤的
 失败消息（负错误码）。`OnFrontDisconnected` 的原因码在 `rsp_info.ErrorID`。
-`OnRspUserPasswordUpdate`、`OnHeartBeatWarning` 不产生消息，只写日志。
+`OnHeartBeatWarning` 不产生消息，只写日志。
 
 分配失败时 `send_rsp` 记一条 `error` 日志并丢弃这条回调，不会崩溃。
 

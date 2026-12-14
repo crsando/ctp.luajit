@@ -255,6 +255,19 @@ do
         OrderStatus = OST_AllTraded, OrderSubmitStatus = OSS_Accepted, VolumeTraded = 1 }
     t.eq(bf, true, "order finishes as filled after cancel fail")
     t.eq(o.state, "filled", "filled")
+
+    -- OSS_CancelRejected carrying a terminal OrderStatus (filled/canceled just before cancel)
+    -- must still enter the terminal state, and clear pending_cancels for that order.
+    local o_race = submit(b, "000000000019", "rb2601", 1, 29)
+    b:on_rtn_order { FrontID = 1, SessionID = 100, OrderRef = "000000000019",
+        ExchangeID = "SHFE", OrderSysID = "509", OrderStatus = OST_NoTradeQueueing, OrderSubmitStatus = OSS_Accepted }
+    b:register_cancel(109, o_race.key)
+    local _, br = b:on_rtn_order { FrontID = 1, SessionID = 100, OrderRef = "000000000019",
+        ExchangeID = "SHFE", OrderSysID = "509",
+        OrderStatus = OST_AllTraded, OrderSubmitStatus = OSS_CancelRejected, VolumeTraded = 1 }
+    t.eq(br, true, "OST_AllTraded + OSS_CancelRejected still transitions to filled")
+    t.eq(o_race.state, "filled", "filled despite OSS_CancelRejected")
+    t.eq(b.pending_cancels[109], nil, "pending_cancels cleaned on terminal transition")
 end
 
 -- 9. OST '2' (PartTradedNotQueueing) and '4' (NoTradeNotQueueing) end as canceled, keeping partial volume (P8)

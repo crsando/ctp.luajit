@@ -152,16 +152,21 @@ lib/<CTP_VER>/                         CTP SDK
 - ✅ 行情心跳警告把状态置为断开。
 - ✅ 订阅回报中的合约指针可能为 NULL。
 - ✅ `ctp_md_stop` 不清空队列。没有 `ctp_md_free` / `ctp_trader_free`；`ctp_trader_release` 是死代码。
-- `malloc` 返回值未检查（`trader.c`；`md.c`、`CustomMdSpi.cpp` ✅）。
-- C 侧 `strcpy` 无长度检查（Lua 入口已在第一轮检查，C 接口本身仍未防护）。
+- ✅ 分配与空指针防护：`trader.c` / `md.c` / `CustomMdSpi.cpp` / `CustomTradeSpi.cpp` 均检查分配结果；`ctp_md_init` / `ctp_trader_init` 支持 `NULL` 并在 OOM 时返回 `NULL`；`OnRtnOrder` / `OnRtnTrade` 补上 `pField == NULL` 防护。
+- ✅ 字符串长度与边界防护：`ctpc.h` 的 `app_id` / `auth_code` 改为 `TThostFtdcAppIDType`（33 字节）/ `TThostFtdcAuthCodeType`（17 字节），消除 `reqAuthenticate` 的栈溢出风险；`ctpc.cpp` / `CustomMdSpi.cpp` / `CustomTradeSpi.cpp` 全部 `strcpy` 改为有界拷贝；`ctp_flow_path` 补上 `base` 长度检查避免 `snprintf` 越界与无符号下溢。
+- ✅ `ctp_stdio.c` 平台分支修复：非 x86-64 glibc 且非 macOS 平台改为 `#elif defined(CTP_STDIO_SUPPORTED)` + `keep` 降级，避免引用未定义的 `ctp_libraries` 导致编译失败。
+- ✅ macOS `make install` 改为复制 `build/` 下已完成 ad-hoc 签名的 framework（`$(BUILD_CTP_LIBS)`），避免安装原始未签名副本。
 - `hook_write`：进程关闭 fd 1/2 后，socket 复用该编号时 SDK 的写会被吞进日志。
 - 回报一侧（`CUSTOM_ON` 列表）也改为生成，覆盖全部 `OnRsp*` / `OnRtn*`。
+- `ctp_trader_t.password` / `front_id` / `session_id` / `state` 的跨线程读写同步，以及 `Release()` 前调用 `RegisterSpi(NULL)` 的兼容性核查。
 
 ### Lua 层与模板
 
-- `trader` 模板 `on_idle` 中处理函数出错会中断整轮消息处理；`collector` 的 `pcall` 吞掉错误不记日志。
+- ✅ 回调容错与边界：`trader` 模板 `on_idle` 已用 `pcall` 隔离单条消息异常；`collector` 的 `on_tick` 已记录错误日志，且 `OnRtnDepthMarketData` 补上 `rsp.field == nil` 防护。
+- ✅ FFI 与订单簿边界修复：`totable` 使用 `strnlen` 按字段定长上限读取字符串；`new_collector` / `new_trader` 先校验参数并解析 provider 库再分配 C 对象；`subscribe({})` / `unsubscribe({})` 返回 `CTPC_E_INVALID`；`Trader:order_insert` 校验 `symbol`/`price`/`volume`/`flag`，`Trader:stop` 清理 `session` 与 `pending_passwords`；`ctp.gbk` 输出缓冲扩大为 `n * 3` 覆盖 GB18030 单字节 `0x80` 扩为 3 字节 UTF-8；`ctp.order_book` 中 `OSS_CancelRejected` 不再掩盖同条回报携带的终态 `OrderStatus`，并在进入终态时清理 `pending_cancels`。
 - 每个 tick 都 `totable` 全部字段。✅ GBK 已统一在 `cast_rsp` 转换（原来只在两处）。
 - 模板仍在 require 时产生副作用，不能注入 fake trader（目前测试靠替换实例方法）。
+- 待评估：`trader` 模板 `stop_trader()` / `OnFrontDisconnected` 的状态切换与 `query:abort_inflight` 顺序、排队查询与 `query.timer` 清理；`order:trade` 超时撤单失败或断线期间超时的兜底策略。
 
 ### 应用层
 

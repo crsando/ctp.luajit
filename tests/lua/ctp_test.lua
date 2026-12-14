@@ -38,6 +38,15 @@ do
     t.raises(function () ctp.new_struct("CThostFtdcInputOrderActionField", { ExchangeID = fits .. "x" }) end,
         "longer than", "oversized string")
 
+    -- non-NUL-terminated char field must stop at its fixed array length
+    local raw_order = ctp.new_struct("CThostFtdcInputOrderActionField", {
+        InstrumentID = "rb2601",
+    })
+    local ex_cap = ffi.sizeof(raw_order.ExchangeID)
+    ffi.fill(raw_order.ExchangeID, ex_cap, string.byte("X"))
+    t.eq(ctp.totable(raw_order, "CThostFtdcInputOrderActionField").ExchangeID,
+        string.rep("X", ex_cap), "unterminated char array bounded by field size")
+
     t.raises(function () ctp.new_struct("CThostFtdcInputOrderActionField", { NoSuchField = 1 }) end,
         "has no field NoSuchField", "unknown field")
     t.raises(function () ctp.new_struct("CThostFtdcInputOrderActionField", { InstrumentID = 1 }) end,
@@ -60,6 +69,10 @@ do
     t.eq(gbk.to_utf8("CTP:\196\227\186"), "CTP:你", "sequence cut at the end is dropped")
     t.eq(gbk.to_utf8("\255\255x"), "\255\255x", "invalid input returned as is")
     t.eq(gbk.to_utf8(string.rep("\196\227", 40)), string.rep("你", 40), "long string")
+    t.eq(gbk.to_utf8("\162\227"), "€", "GB18030 euro sign")
+    -- glibc GB18030 maps 0x80 -> € (1 byte -> 3 UTF-8 bytes); macOS libiconv treats 0x80 as EILSEQ
+    local euro_single = gbk.to_utf8("\128")
+    t.eq(euro_single == "€" or euro_single == "\128", true, "0x80 never fails with E2BIG")
 
     local p = ctp.new_struct("CThostFtdcOrderField", {
         InstrumentID = "rb2601",
@@ -104,6 +117,28 @@ do
     t.raises(function ()
         ctp.new_trader { front_addr = "tcp://127.0.0.1:1", broker = string.rep("9", 11), user = "u", pass = "p" }
     end, "broker is longer than 10 bytes", "oversized broker")
+    t.raises(function ()
+        ctp.new_trader { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "u", pass = "p",
+            app_id = string.rep("a", 33) }
+    end, "app_id is longer than 32 bytes", "oversized app_id refused before reqAuthenticate")
+    t.raises(function ()
+        ctp.new_trader { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "u", pass = "p",
+            auth_code = string.rep("c", 17) }
+    end, "auth_code is longer than 16 bytes", "oversized auth_code refused before reqAuthenticate")
+    local max_auth = ctp.new_trader {
+        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "u", pass = "p",
+        app_id = string.rep("a", 32), auth_code = string.rep("c", 16),
+    }
+    t.eq(ffi.string(max_auth.trader.app_id), string.rep("a", 32), "32-byte app_id accepted")
+    t.eq(ffi.string(max_auth.trader.auth_code), string.rep("c", 16), "16-byte auth_code accepted")
+
+    -- empty subscribe/unsubscribe returns CTPC_E_INVALID instead of an FFI type error
+    local rc_sub, err_sub = default_md:subscribe {}
+    t.eq(rc_sub, -101, "empty subscribe returns CTPC_E_INVALID")
+    t.eq(err_sub, "no valid symbol table", "empty subscribe message")
+    local rc_unsub, err_unsub = default_md:unsubscribe {}
+    t.eq(rc_unsub, -101, "empty unsubscribe returns CTPC_E_INVALID")
+    t.eq(err_unsub, "no valid symbol table", "empty unsubscribe message")
     t.raises(function () ctp.new_collector { front_addr = "tcp://127.0.0.1:1", broker = "9999" } end,
         "user must be a string", "collector without user")
     -- the SDK crashes on these
@@ -221,7 +256,14 @@ do
     t.eq(err, "trader not started", "order_insert not started message")
     t.eq(trader.order_ref, 103, "failed insert spends its ref")
     t.eq((trader:order_insert("rb2601", 3500, 0, ctp.THOST_FTDC_OF_Open)), nil, "zero volume refused")
-    t.eq(trader.order_ref, 103, "zero volume spends no ref")
+    t.eq((trader:order_insert("", 3500, 1, ctp.THOST_FTDC_OF_Open)), nil, "empty symbol refused")
+    t.eq((trader:order_insert("rb2601", nil, 1, ctp.THOST_FTDC_OF_Open)), nil, "nil price refused")
+    t.eq((trader:order_insert("rb2601", 0 / 0, 1, ctp.THOST_FTDC_OF_Open)), nil, "NaN price refused")
+    t.eq((trader:order_insert("rb2601", 3500, 1.5, ctp.THOST_FTDC_OF_Open)), nil, "fractional volume refused")
+    t.eq((trader:order_insert("rb2601", 3500, 1, nil)), nil, "nil flag refused")
+    t.eq((trader:order_insert("rb2601", 3500, 1, "01")), nil, "multi-char flag refused")
+    t.eq((trader:order_insert("rb2601", 3500, 1, 300)), nil, "out-of-range byte flag refused")
+    t.eq(trader.order_ref, 103, "invalid order_insert args spend no ref")
 
     -- the fields sent, captured instead of sent
     local sent
@@ -320,6 +362,34 @@ do
     local pwmsg = tr:recv(false)
     t.eq(pwmsg and pwmsg.func_name, "OnRspUserPasswordUpdate", "password update message received")
     t.eq(ffi.string(tr.trader.password), "via_recv", "recv commits password on success")
+
+    -- stop clears session and pending_passwords while keeping order_ref monotonic
+    tr.pending_passwords[99] = "stale"
+    tr:stop()
+    t.eq(tr.session, nil, "stop clears session")
+    t.eq(next(tr.pending_passwords), nil, "stop clears pending_passwords")
+    t.eq(tr.order_ref, 42, "stop preserves order_ref high-water mark")
+
+    -- C-level init safety: NULL allocation and bounded copy without overflow
+    local c_md = C.ctp_md_init(nil, string.rep("f", 200), string.rep("b", 50), string.rep("u", 50))
+    t.eq(c_md ~= nil, true, "ctp_md_init(NULL, ...) allocates")
+    t.eq(#ffi.string(c_md.front_addr), ffi.sizeof(c_md.front_addr) - 1, "ctp_md_init bounds front_addr")
+    t.eq(#ffi.string(c_md.broker), ffi.sizeof(c_md.broker) - 1, "ctp_md_init bounds broker")
+    t.eq(#ffi.string(c_md.user), ffi.sizeof(c_md.user) - 1, "ctp_md_init bounds user")
+
+    local c_tr = C.ctp_trader_init(nil, "tcp://127.0.0.1:1", "9999", "u", "p",
+        string.rep("a", 100), string.rep("c", 100))
+    t.eq(c_tr ~= nil, true, "ctp_trader_init(NULL, ...) allocates")
+    t.eq(#ffi.string(c_tr.app_id), ffi.sizeof(c_tr.app_id) - 1, "ctp_trader_init bounds app_id")
+    t.eq(#ffi.string(c_tr.auth_code), ffi.sizeof(c_tr.auth_code) - 1, "ctp_trader_init bounds auth_code")
+
+    -- oversized CTPC_FLOW_DIR must fail cleanly instead of overflowing stack buffer
+    pcall(ffi.cdef, "int setenv(const char *name, const char *value, int overwrite); int unsetenv(const char *name);")
+    ffi.C.setenv("CTPC_FLOW_DIR", "/" .. string.rep("d", 300), 1)
+    local ok_start, err_start = tr:start()
+    ffi.C.unsetenv("CTPC_FLOW_DIR")
+    t.eq(ok_start, nil, "oversized CTPC_FLOW_DIR refuses start")
+    t.eq(err_start, "ctp_trader_start failed", "oversized CTPC_FLOW_DIR error")
 end
 
 t.done()

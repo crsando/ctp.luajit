@@ -192,6 +192,7 @@ end
 
 function E.OnRtnDepthMarketData(rsp)
     local tick = rsp.field
+    if not tick then return end
     quotes[tick.InstrumentID] = tick.LastPrice
     -- 这个 on_tick 有可能会被改变，我们每次要取最新的函数，然后pcall
     local ok, err = pcall(S.on_tick, tick)

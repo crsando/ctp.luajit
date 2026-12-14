@@ -360,7 +360,7 @@ init(void) {
 
     log_info("ctp stdio | macOS: SDK output is kept as is (see docs/logging.md)");
     return;
-#else
+#elif defined(CTP_STDIO_SUPPORTED)
     const char *env = getenv("CTPC_OUTPUT");
     int mode = env != NULL ? ctp_stdio_parse_mode(env) : CTP_OUTPUT_LOG;
 
@@ -376,6 +376,9 @@ init(void) {
         if (n > 0)
             log_debug("ctp stdio | %s | %d slots redirected", ctp_libraries[i], n);
     }
+#else
+    log_info("ctp stdio | unsupported platform: SDK output is kept as is (see docs/logging.md)");
+    return;
 #endif
 }
 

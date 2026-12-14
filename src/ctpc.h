@@ -114,8 +114,8 @@ typedef struct _ctp_trader_t {
     char broker[11]; // BrokerID
     char user[13]; // InvestorID
     char password[41]; // InvestorPassword
-    char app_id[256];
-    char auth_code[256];
+    TThostFtdcAppIDType app_id;
+    TThostFtdcAuthCodeType auth_code;
 
     int state; // CTPC_TRADER_*
     bool production_mode; // true: production API (default), false: evaluation API (CTP 6.7.13+)

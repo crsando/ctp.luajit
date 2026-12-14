@@ -286,8 +286,7 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/ctpc_req.o: $(GEN_CPP) | $(BUILD_DIR)
 	$(CXX) $(ALL_CPPFLAGS) $(ALL_CXXFLAGS) -c $< -o $@
 
-# On macOS the frameworks are linked from $(BUILD_DIR), so the target also
-# depends on the copies made there ($(BUILD_CTP_LIBS)).
+# On macOS, check that libuv is universal before a universal build fails late.
 ifeq ($(PLATFORM),macos)
 # A universal build needs a universal libuv. Homebrew's is single-architecture
 # for the host, so say so up front instead of letting ld fail on the second
@@ -343,10 +342,10 @@ install: all
 	install -d -m 0755 $(DESTDIR)$(PKG_LIB_DIR) $(DESTDIR)$(PROVIDER_CTP_DIR) $(DESTDIR)$(INCLUDE_DIR) $(DESTDIR)$(LUA_DIR)/templates
 	install -m 0755 $(TARGET) $(DESTDIR)$(PKG_LIB_DIR)/
 ifeq ($(PLATFORM),macos)
-	$(RM) -r $(addprefix $(DESTDIR)$(PROVIDER_CTP_DIR)/,$(notdir $(CTP_LIBS)))
-	cp -R $(CTP_LIBS) $(DESTDIR)$(PROVIDER_CTP_DIR)/
+	$(RM) -r $(addprefix $(DESTDIR)$(PROVIDER_CTP_DIR)/,$(notdir $(BUILD_CTP_LIBS)))
+	cp -R $(BUILD_CTP_LIBS) $(DESTDIR)$(PROVIDER_CTP_DIR)/
 else
-	install -m 0755 $(CTP_LIBS) $(DESTDIR)$(PROVIDER_CTP_DIR)/
+	install -m 0755 $(BUILD_CTP_LIBS) $(DESTDIR)$(PROVIDER_CTP_DIR)/
 endif
 	install -m 0644 $(CDEFS) $(DESTDIR)$(PKG_LIB_DIR)/
 	install -m 0644 $(PUBLIC_HEADERS) $(CTP_HEADERS) $(DESTDIR)$(INCLUDE_DIR)/

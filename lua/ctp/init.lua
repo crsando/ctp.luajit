@@ -11,6 +11,8 @@
 local ffi = require "ffi"
 local to_utf8 = require("ctp.gbk").to_utf8
 
+pcall(ffi.cdef, "size_t strnlen(const char *s, size_t maxlen);")
+
 local function find_libdir()
     local dir = os.getenv("CTPC_LIBDIR")
     if dir and dir ~= "" then return dir end
@@ -206,7 +208,7 @@ local function totable(p, name, utf8)
     for _, f in ipairs(l.list) do
         local k = f[1]
         if f[2] == "string" then
-            o[k] = ffi.string(p[k])
+            o[k] = ffi.string(p[k], ffi.C.strnlen(p[k], f[3]))
         else
             o[k] = tonumber(p[k])
         end
@@ -263,20 +265,37 @@ function M.totable(p, name, utf8)
     return totable(p, name, utf8)
 end
 
+-- Field byte capacities of libctpc structs, computed once without allocating
+-- a live ctp_md_t / ctp_trader_t so validation errors never leak C state.
+local function struct_field_sizes(ctype, fields)
+    local proto = ffi.new(ctype)
+    local sizes = {}
+    for _, f in ipairs(fields) do
+        sizes[f] = ffi.sizeof(proto[f])
+    end
+    return sizes
+end
+
+local MD_SIZES = struct_field_sizes("ctp_md_t", { "front_addr", "broker", "user", "md_lib" })
+local TRADER_SIZES = struct_field_sizes("ctp_trader_t", {
+    "front_addr", "broker", "user", "password", "app_id", "auth_code", "trader_lib",
+})
+
 -- Check a string bound for a fixed-size char array of a libctpc struct.
-local function check_string(s, field, value, label)
+local function check_string(sizes, field, value, label)
     if type(value) ~= "string" then
         error(string.format("%s: %s must be a string, got %s", label, field, type(value)), 3)
     end
-    if #value >= ffi.sizeof(s[field]) then
-        error(string.format("%s: %s is longer than %d bytes", label, field, ffi.sizeof(s[field]) - 1), 3)
+    local cap = sizes[field]
+    if #value >= cap then
+        error(string.format("%s: %s is longer than %d bytes", label, field, cap - 1), 3)
     end
     return value
 end
 
 -- The SDK crashes on a front address without "protocol://"; see ctpc.cpp.
-local function check_front_addr(s, value, label)
-    check_string(s, "front_addr", value, label)
+local function check_front_addr(sizes, value, label)
+    check_string(sizes, "front_addr", value, label)
     if not value:match("^%a[%w]*://.") then
         error(string.format("%s: front_addr %q must look like tcp://host:port", label, value), 3)
     end
@@ -304,11 +323,11 @@ local function cast_rsp(rsp)
 end
 
 local function symbols_table_to_char_pp(symbols)
-    assert(type(symbols) == "table")
+    assert(type(symbols) == "table", "symbols must be a table")
     local num = #symbols
 
     if num == 0 then
-        return 0, "no valid symbol table"
+        return nil, 0, nil
     end
 
     local c_symbols = ffi.new("char *[?]", num)
@@ -347,14 +366,17 @@ end
 function M.new_collector(server)
     assert(server, "new_collector: server config required")
 
+    local front_addr = check_front_addr(MD_SIZES, server.front_addr, "new_collector")
+    local broker = check_string(MD_SIZES, "broker", server.broker, "new_collector")
+    local user = check_string(MD_SIZES, "user", server.user, "new_collector")
+    local production = check_production(server.production, "new_collector")
+    local md_lib = check_string(MD_SIZES, "md_lib", resolve_sdk_lib("md", server.provider, "new_collector"), "new_collector")
+
     local md = C.ctp_md_new()
-    C.ctp_md_init(md,
-        check_front_addr(md, server.front_addr, "new_collector"),
-        check_string(md, "broker", server.broker, "new_collector"),
-        check_string(md, "user", server.user, "new_collector"))
-    md.production_mode = check_production(server.production, "new_collector")
-    local md_lib = resolve_sdk_lib("md", server.provider, "new_collector")
-    ffi.copy(md.md_lib, check_string(md, "md_lib", md_lib, "new_collector"))
+    if md == nil then error("new_collector: out of memory", 2) end
+    C.ctp_md_init(md, front_addr, broker, user)
+    md.production_mode = production
+    ffi.copy(md.md_lib, md_lib)
 
     return setmetatable({ md = md }, Collector)
 end
@@ -379,12 +401,22 @@ end
 
 function Collector:subscribe(symbols)
     local c_symbols, num, buffers = symbols_table_to_char_pp(symbols)
-    return md_result(C.ctp_md_subscribe(self.md, c_symbols, num))
+    if num == 0 then
+        return C.CTPC_E_INVALID, "no valid symbol table"
+    end
+    local rc = C.ctp_md_subscribe(self.md, c_symbols, num)
+    local _ = buffers
+    return md_result(rc)
 end
 
 function Collector:unsubscribe(symbols)
     local c_symbols, num, buffers = symbols_table_to_char_pp(symbols)
-    return md_result(C.ctp_md_unsubscribe(self.md, c_symbols, num))
+    if num == 0 then
+        return C.CTPC_E_INVALID, "no valid symbol table"
+    end
+    local rc = C.ctp_md_unsubscribe(self.md, c_symbols, num)
+    local _ = buffers
+    return md_result(rc)
 end
 
 -- Create the API and start connecting; whether that works arrives later as
@@ -434,18 +466,22 @@ Trader.__index = Trader
 -- terminal authentication (empty when the front does not require it).
 function M.new_trader(server)
     assert(server, "new_trader: server config required")
+
+    local front_addr = check_front_addr(TRADER_SIZES, server.front_addr, "new_trader")
+    local broker = check_string(TRADER_SIZES, "broker", server.broker, "new_trader")
+    local user = check_string(TRADER_SIZES, "user", server.user, "new_trader")
+    local pass = check_string(TRADER_SIZES, "password", server.pass, "new_trader")
+    local app_id = check_string(TRADER_SIZES, "app_id", server.app_id or "", "new_trader")
+    local auth_code = check_string(TRADER_SIZES, "auth_code", server.auth_code or "", "new_trader")
+    local production = check_production(server.production, "new_trader")
+    local trader_lib = check_string(TRADER_SIZES, "trader_lib",
+        resolve_sdk_lib("trader", server.provider, "new_trader"), "new_trader")
+
     local trader = C.ctp_trader_new()
-    C.ctp_trader_init(trader,
-        check_front_addr(trader, server.front_addr, "new_trader"),
-        check_string(trader, "broker", server.broker, "new_trader"),
-        check_string(trader, "user", server.user, "new_trader"),
-        check_string(trader, "password", server.pass, "new_trader"),
-        check_string(trader, "app_id", server.app_id or "", "new_trader"),
-        check_string(trader, "auth_code", server.auth_code or "", "new_trader")
-    )
-    trader.production_mode = check_production(server.production, "new_trader")
-    local trader_lib = resolve_sdk_lib("trader", server.provider, "new_trader")
-    ffi.copy(trader.trader_lib, check_string(trader, "trader_lib", trader_lib, "new_trader"))
+    if trader == nil then error("new_trader: out of memory", 2) end
+    C.ctp_trader_init(trader, front_addr, broker, user, pass, app_id, auth_code)
+    trader.production_mode = production
+    ffi.copy(trader.trader_lib, trader_lib)
     return setmetatable({
         trader = trader,
         -- filled into every request whose struct has these fields
@@ -476,6 +512,8 @@ end
 
 function Trader:stop()
     C.ctp_trader_stop(self.trader)
+    self.session = nil
+    self.pending_passwords = {}
     return self
 end
 
@@ -572,8 +610,25 @@ end
 -- SessionID / OrderRef, as CTP reports it back in OnRtnOrder; or nil and an
 -- error when the order could not be sent.
 function Trader:order_insert(symbol, price, volume, flag)
-    if type(volume) ~= "number" or volume == 0 then
-        return nil, "volume must be a non-zero number"
+    if type(symbol) ~= "string" or symbol == "" then
+        return nil, "symbol must be a non-empty string"
+    end
+    if type(price) ~= "number" or price ~= price then
+        return nil, "price must be a number"
+    end
+    if type(volume) ~= "number" or volume == 0 or volume % 1 ~= 0 then
+        return nil, "volume must be a non-zero integer"
+    end
+    local offset_flag
+    if type(flag) == "number" then
+        if flag < 0 or flag > 255 or flag % 1 ~= 0 then
+            return nil, "flag must be a char byte or 1-character string"
+        end
+        offset_flag = string.char(flag)
+    elseif type(flag) == "string" and #flag == 1 then
+        offset_flag = flag
+    else
+        return nil, "flag must be a char byte or 1-character string"
     end
     local ref, err = self:next_order_ref()
     if not ref then return nil, err end
@@ -582,7 +637,7 @@ function Trader:order_insert(symbol, price, volume, flag)
         OrderRef = ref,
         Direction = volume > 0 and M.THOST_FTDC_D_Buy or M.THOST_FTDC_D_Sell,
         VolumeTotalOriginal = math.abs(volume),
-        CombOffsetFlag = type(flag) == "number" and string.char(flag) or flag,
+        CombOffsetFlag = offset_flag,
         CombHedgeFlag = string.char(M.THOST_FTDC_HF_Speculation),
         VolumeCondition = M.THOST_FTDC_VC_AV,
         MinVolume = 1,

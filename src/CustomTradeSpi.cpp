@@ -63,10 +63,10 @@ void CustomTradeSpi::OnFrontConnected()
 int CustomTradeSpi::reqAuthenticate() {
 	CThostFtdcReqAuthenticateField field;
 	memset(&field, 0, sizeof(field));
-	strcpy(field.BrokerID, this->_trader->broker);
-	strcpy(field.UserID, this->_trader->user);
-	strcpy(field.AppID, this->_trader->app_id);
-	strcpy(field.AuthCode, this->_trader->auth_code);
+	snprintf(field.BrokerID, sizeof(field.BrokerID), "%s", this->_trader->broker);
+	snprintf(field.UserID, sizeof(field.UserID), "%s", this->_trader->user);
+	snprintf(field.AppID, sizeof(field.AppID), "%s", this->_trader->app_id);
+	snprintf(field.AuthCode, sizeof(field.AuthCode), "%s", this->_trader->auth_code);
 	return ctp_trader_ReqAuthenticate(this->_trader, &field);
 }
 
@@ -100,7 +100,7 @@ void CustomTradeSpi::OnRspUserLogin(
 		// session info
 		this->_trader->front_id = pRspUserLogin->FrontID;
 		this->_trader->session_id = pRspUserLogin->SessionID;
-		strcpy(this->_trader->max_order_ref, pRspUserLogin->MaxOrderRef);
+		snprintf(this->_trader->max_order_ref, sizeof(this->_trader->max_order_ref), "%s", pRspUserLogin->MaxOrderRef);
 		set_state(this->_trader, CTPC_TRADER_LOGGED_IN);
 	}
 	else if (pRspInfo != NULL)
@@ -217,6 +217,10 @@ void CustomTradeSpi::OnRspQryOrder(CThostFtdcOrderField * pField, CThostFtdcRspI
 
 void CustomTradeSpi::OnRtnOrder(CThostFtdcOrderField *pField)
 {
+    if (pField == NULL) {
+        log_warn("OnRtnOrder | NULL field");
+        return;
+    }
     char submit_status[128];
     char order_status[128];
     switch (pField->OrderSubmitStatus) {
@@ -307,6 +311,10 @@ void CustomTradeSpi::OnRtnOrder(CThostFtdcOrderField *pField)
 
 void CustomTradeSpi::OnRtnTrade(CThostFtdcTradeField *pField)
 {
+	if (pField == NULL) {
+		log_warn("OnRtnTrade | NULL field");
+		return;
+	}
 	log_debug("OnRtnTrade | Sys: %s+%s | %s | Time: %s %s | %lf | %d | %c",
 			pField->ExchangeID,
 			pField->OrderSysID,
@@ -365,9 +373,9 @@ int CustomTradeSpi::reqUserLogin()
 	log_debug("reqUserLogin | %s | %s", this->_trader->broker, this->_trader->user);
 	CThostFtdcReqUserLoginField loginReq;
 	memset(&loginReq, 0, sizeof(loginReq));
-	strcpy(loginReq.BrokerID, this->_trader->broker);
-	strcpy(loginReq.UserID, this->_trader->user);
-	strcpy(loginReq.Password, this->_trader->password);
+	snprintf(loginReq.BrokerID, sizeof(loginReq.BrokerID), "%s", this->_trader->broker);
+	snprintf(loginReq.UserID, sizeof(loginReq.UserID), "%s", this->_trader->user);
+	snprintf(loginReq.Password, sizeof(loginReq.Password), "%s", this->_trader->password);
 	return ctp_trader_ReqUserLogin(this->_trader, &loginReq);
 }
 
@@ -377,8 +385,8 @@ int CustomTradeSpi::reqSettlementInfoConfirm()
 	log_debug("reqSettlementInfoConfirm");
 	CThostFtdcSettlementInfoConfirmField settlementConfirmReq;
 	memset(&settlementConfirmReq, 0, sizeof(settlementConfirmReq));
-	strcpy(settlementConfirmReq.BrokerID, this->_trader->broker);
-	strcpy(settlementConfirmReq.InvestorID, this->_trader->user);
+	snprintf(settlementConfirmReq.BrokerID, sizeof(settlementConfirmReq.BrokerID), "%s", this->_trader->broker);
+	snprintf(settlementConfirmReq.InvestorID, sizeof(settlementConfirmReq.InvestorID), "%s", this->_trader->user);
 
 	return ctp_trader_ReqSettlementInfoConfirm(this->_trader, &settlementConfirmReq);
 }

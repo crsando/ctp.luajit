@@ -104,9 +104,10 @@ do
         if tick.InstrumentID == "bad" then error("boom") end
         seen[#seen + 1] = tick.InstrumentID
     end
-    feed({ "OnRtnDepthMarketData", nil, { InstrumentID = "bad", LastPrice = 1 } },
+    feed({ "OnRtnDepthMarketData", nil, nil },
+         { "OnRtnDepthMarketData", nil, { InstrumentID = "bad", LastPrice = 1 } },
          { "OnRtnDepthMarketData", nil, { InstrumentID = "rb2601", LastPrice = 3500 } })
-    t.eq(table.concat(seen, ","), "rb2601", "tick after a failing on_tick")
+    t.eq(table.concat(seen, ","), "rb2601", "tick after nil field and failing on_tick")
     t.eq(S.get_quotes().rb2601, 3500, "quote updated")
     t.eq(S.status().tick_errors, 1, "on_tick failure counted")
 end

@@ -49,8 +49,8 @@ void CustomMdSpi::OnFrontConnected()
 
 	CThostFtdcReqUserLoginField loginReq;
 	memset(&loginReq, 0, sizeof(loginReq));
-	strcpy(loginReq.BrokerID, this->_md->broker);
-	strcpy(loginReq.UserID, this->_md->user);
+	snprintf(loginReq.BrokerID, sizeof(loginReq.BrokerID), "%s", this->_md->broker);
+	snprintf(loginReq.UserID, sizeof(loginReq.UserID), "%s", this->_md->user);
 	int rc = g_pMdUserApi->ReqUserLogin(&loginReq, 0);
 	if (rc != 0) {
 		// no response will come; report the failure as one

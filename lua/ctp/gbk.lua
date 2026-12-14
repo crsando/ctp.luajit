@@ -68,8 +68,8 @@ function M.to_utf8(s)
     if cd == nil or type(s) ~= "string" or not s:find("[\128-\255]") then return s end
 
     local n = #s
-    -- GB18030 -> UTF-8 grows at most 1.5x (2 bytes -> 3); 4-byte stays 4
-    local size = n * 2
+    -- Worst-case GB18030 -> UTF-8 expansion is 3x (single-byte 0x80 '€' -> 3 UTF-8 bytes).
+    local size = n * 3
     local inbuf = ffi.new("char[?]", n)
     ffi.copy(inbuf, s, n)
     local out = ffi.new("char[?]", size)

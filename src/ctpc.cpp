@@ -245,7 +245,12 @@ static int ctp_flow_mkdir(const char * path) {
 static int ctp_flow_path(char * out, size_t n, const char * root, const char * broker, const char * user) {
     const char * parts[3] = { root, broker, user };
     const char * base = ctp_flow_base();
-    size_t len = (size_t)snprintf(out, n, "%s", base);
+    int base_len = snprintf(out, n, "%s", base);
+    if (base_len < 0 || (size_t)base_len >= n) {
+        log_error("flow path | base too long: %s", base);
+        return -1;
+    }
+    size_t len = (size_t)base_len;
 
     // A base from the environment may end with '/'; do not double it.
     while (len > 1 && out[len - 1] == '/')
@@ -280,12 +285,29 @@ static int ctp_flow_path(char * out, size_t n, const char * root, const char * b
 // RegisterFront crashes inside the SDK on an address without "protocol://"
 // (e.g. "1.2.3.4:5" instead of "tcp://1.2.3.4:5"), so refuse those here.
 static int ctp_front_addr_ok(const char * addr) {
+    if (addr == NULL) {
+        log_error("front address is NULL; expected protocol://host:port, e.g. tcp://host:port");
+        return 0;
+    }
     const char * p = strstr(addr, "://");
     if (p == NULL || p == addr || p[3] == '\0') {
         log_error("front address %s is not protocol://host:port, e.g. tcp://host:port", addr);
         return 0;
     }
     return 1;
+}
+
+static void ctp_copy_field(char * dst, size_t dst_size, const char * src, const char * field) {
+    if (dst_size == 0)
+        return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    int n = snprintf(dst, dst_size, "%s", src);
+    if (n < 0 || (size_t)n >= dst_size) {
+        log_warn("ctpc | %s truncated to %zu bytes", field, dst_size - 1);
+    }
 }
 
 // MD API
@@ -360,12 +382,16 @@ int ctp_md_stop(ctp_md_t * md) {
 
 ctp_md_t * ctp_md_init(ctp_md_t * md, const char front_addr[], const char broker[], const char user[]) 
 {
-    log_debug("ctp_md_init | %s | %s", front_addr, broker);
+    log_debug("ctp_md_init | %s | %s", front_addr ? front_addr : "", broker ? broker : "");
+    if (md == NULL) {
+        md = ctp_md_new();
+        if (md == NULL)
+            return NULL;
+    }
 
-	// <TODO> Check string length
-	strcpy(md->front_addr, &front_addr[0]);
-	strcpy(md->broker, &broker[0]);
-	strcpy(md->user, &user[0]);
+    ctp_copy_field(md->front_addr, sizeof(md->front_addr), front_addr, "front_addr");
+    ctp_copy_field(md->broker, sizeof(md->broker), broker, "broker");
+    ctp_copy_field(md->user, sizeof(md->user), user, "user");
 
     md->_api = NULL;
     md->_spi = NULL;
@@ -401,18 +427,21 @@ ctp_trader_t * ctp_trader_init(
     const char app_id[], const char auth_code[]
     )
 {
-	log_debug("ctp_trader_init | %s | %s | %s | %s", front_addr, broker, user, app_id);
+	log_debug("ctp_trader_init | %s | %s | %s | %s",
+        front_addr ? front_addr : "", broker ? broker : "",
+        user ? user : "", app_id ? app_id : "");
     if(trader == NULL) {
         trader = ctp_trader_new();
+        if (trader == NULL)
+            return NULL;
     }
-	assert(trader != NULL);
 
-    strcpy(trader->front_addr, front_addr);
-    strcpy(trader->broker, broker);
-    strcpy(trader->user, user);
-    strcpy(trader->password, password);
-    strcpy(trader->app_id, app_id);
-    strcpy(trader->auth_code, auth_code);
+    ctp_copy_field(trader->front_addr, sizeof(trader->front_addr), front_addr, "front_addr");
+    ctp_copy_field(trader->broker, sizeof(trader->broker), broker, "broker");
+    ctp_copy_field(trader->user, sizeof(trader->user), user, "user");
+    ctp_copy_field(trader->password, sizeof(trader->password), password, "password");
+    ctp_copy_field(trader->app_id, sizeof(trader->app_id), app_id, "app_id");
+    ctp_copy_field(trader->auth_code, sizeof(trader->auth_code), auth_code, "auth_code");
     trader->production_mode = true;
     trader->trader_lib[0] = '\0';
 
