@@ -41,6 +41,8 @@ ctp_rsp_t * ctp_md_recv(ctp_md_t * md, bool blocking) {
 }
 
 int ctp_md_drain(ctp_md_t * md) {
+    if (md == NULL || md->mq == NULL)
+        return 0;
     int n = 0;
     ctp_rsp_t * r;
     while ((r = msgq_pop(md->mq, false)) != NULL) {

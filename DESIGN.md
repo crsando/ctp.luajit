@@ -192,7 +192,7 @@ lib/<CTP_VER>/                         CTP SDK
 - ✅ 字符串长度与边界防护：`ctpc.h` 的 `app_id` / `auth_code` 改为 `TThostFtdcAppIDType`（33 字节）/ `TThostFtdcAuthCodeType`（17 字节），消除 `reqAuthenticate` 的栈溢出风险；`ctpc.cpp` / `CustomMdSpi.cpp` / `CustomTradeSpi.cpp` 全部 `strcpy` 改为有界拷贝；`flow.c` 保持 `base` 与完整路径长度检查避免越界。
 - ✅ `ctp_stdio.c` 平台分支修复：非 x86-64 glibc 且非 macOS 平台改为 `#elif defined(CTP_STDIO_SUPPORTED)` + `keep` 降级，避免引用未定义的 `ctp_libraries` 导致编译失败。
 - ✅ macOS `make install` 改为复制 `build/` 下已完成 ad-hoc 签名的 framework（`$(BUILD_CTP_LIBS)`），避免安装原始未签名副本。
-- [ ] **补齐 `ctp_md_free` / `ctp_trader_free` 与 Lua `ffi.gc`**：目前只实现了 `msgq_delete`，`new_collector` / `new_trader` 分配的 C 结构体与 `msgq` 尚未释放（高频创建或服务重启场景会泄漏）。
+- ✅ 补齐 `ctp_md_free` / `ctp_trader_free` 与 Lua `ffi.gc`：`ctpc.cpp` 导出释放函数（先幂等 `stop` 再 `msgq_delete` + `free`，空指针安全），`lua/ctp/init.lua` 在 `new_collector` / `new_trader` 中绑定 `ffi.gc` 终结器，新增 `lifecycle_test`（ASan/UBSan）与 Lua GC 测试。
 - [ ] **C 层跨线程同步与 `Release()` 顺序**：`ctp_trader_t.password`（Lua 改密写与 SPI 重连读）、`state` / `front_id` / `session_id` 的原子/加锁同步（以及 `Trader:session_info()` 改读 Lua `self.session`），核查 `Release()` 前调用 `RegisterSpi(NULL)` 的 SDK 兼容性。
 - [ ] **`hook_write` fd 复用问题**：进程关闭 fd 1/2 后，socket 复用该编号时 SDK 的写会被吞进日志。
 - [ ] **回报侧代码生成**：将 `CUSTOM_ON` 列表也改为由 `tools/gen.lua` 生成，覆盖全部 `OnRsp*` / `OnRtn*`。
@@ -229,7 +229,7 @@ lib/<CTP_VER>/                         CTP SDK
 
 `make test`：
 
-- `test-c`：`ctp_rsp_t` 布局与释放、行情队列 `msgq`、flow 目录按实例隔离与崩溃回收 `flow_test`（均以 ASan/UBSan/LSan 编译）、
+- `test-c`：`ctp_rsp_t` 布局与释放、行情队列 `msgq`、flow 目录按实例隔离与崩溃回收 `flow_test`、`ctp_*_free` 生命周期 `lifecycle_test`（均以 ASan/UBSan/LSan 编译）、
   CTP 输出改道（假 SDK + 真实 SDK）。
 - `test-gen`：头文件中的 `ReqXxx` 数量与 libctpc.so 导出的包装数量一致（独立于生成器统计）。
 - `test-lua`：绑定层（常量、struct 填充/转换、长度检查、默认字段、未启动时的错误码），

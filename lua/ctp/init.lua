@@ -381,6 +381,7 @@ function M.new_collector(server)
 
     local md = C.ctp_md_new()
     if md == nil then error("new_collector: out of memory", 2) end
+    ffi.gc(md, C.ctp_md_free)
     C.ctp_md_init(md, front_addr, broker, user)
     md.production_mode = production
     ffi.copy(md.md_lib, md_lib)
@@ -486,6 +487,7 @@ function M.new_trader(server)
 
     local trader = C.ctp_trader_new()
     if trader == nil then error("new_trader: out of memory", 2) end
+    ffi.gc(trader, C.ctp_trader_free)
     C.ctp_trader_init(trader, front_addr, broker, user, pass, app_id, auth_code)
     trader.production_mode = production
     ffi.copy(trader.trader_lib, trader_lib)
@@ -610,7 +612,11 @@ function Trader:next_order_ref()
     return string.format("%012d", self.order_ref)
 end
 
--- Insert an order. symbol: InstrumentID; price < 0.0001: LastPrice + IOC,
+local function is_finite_number(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+-- Insert an order. symbol: InstrumentID; price == 0 (or < 0.0001): LastPrice + IOC,
 -- otherwise a limit order good for the day; volume: buy when positive, sell
 -- when negative; flag: the offset, THOST_FTDC_OF_* (a byte or a 1-char
 -- string). Returns the order's identity, BrokerID / InvestorID / FrontID /
@@ -620,15 +626,19 @@ function Trader:order_insert(symbol, price, volume, flag)
     if type(symbol) ~= "string" or symbol == "" then
         return nil, "symbol must be a non-empty string"
     end
-    if type(price) ~= "number" or price ~= price then
-        return nil, "price must be a number"
+    local inst_field = layout("CThostFtdcInputOrderField").by_name.InstrumentID
+    if inst_field and #symbol >= inst_field[3] then
+        return nil, string.format("symbol is longer than %d bytes", inst_field[3] - 1)
     end
-    if type(volume) ~= "number" or volume == 0 or volume % 1 ~= 0 then
+    if not is_finite_number(price) or price < 0 then
+        return nil, "price must be a non-negative finite number"
+    end
+    if not is_finite_number(volume) or volume == 0 or volume % 1 ~= 0 then
         return nil, "volume must be a non-zero integer"
     end
     local offset_flag
     if type(flag) == "number" then
-        if flag < 0 or flag > 255 or flag % 1 ~= 0 then
+        if not is_finite_number(flag) or flag < 0 or flag > 255 or flag % 1 ~= 0 then
             return nil, "flag must be a char byte or 1-character string"
         end
         offset_flag = string.char(flag)
@@ -661,7 +671,8 @@ function Trader:order_insert(symbol, price, volume, flag)
         fields.LimitPrice = price
         fields.TimeCondition = M.THOST_FTDC_TC_GFD -- 当日有效
     end
-    local rc, msg = self:req("OrderInsert", fields)
+    local ok, rc, msg = pcall(self.req, self, "OrderInsert", fields)
+    if not ok then return nil, tostring(rc) end
     if rc < 0 then return nil, msg end
     return {
         BrokerID = self.defaults.BrokerID,

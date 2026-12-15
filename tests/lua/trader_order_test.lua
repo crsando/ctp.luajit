@@ -525,11 +525,48 @@ do
     t.eq(entry and entry.reason:find("InstrumentID too long", 1, true) ~= nil, true, "pcall error surfaced")
     rec.insert_throw = nil
 
-    -- Invalid timeout / cancel_timeout
+    -- Invalid timeout / cancel_timeout / order args
     st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 0 })()
     t.eq(st, "failed", "timeout=0 rejected")
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = math.huge })()
+    t.eq(st, "failed", "inf timeout rejected")
     st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 500, cancel_timeout = -1 })()
     t.eq(st, "failed", "negative cancel_timeout rejected")
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 500, cancel_retry_ms = 0 })()
+    t.eq(st, "failed", "non-positive cancel_retry_ms rejected")
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 500, max_cancel_retries = 0 })()
+    t.eq(st, "failed", "zero max_cancel_retries rejected")
+    st, entry = spawn(S.trade, { symbol = "", price = 3500, volume = 1 })()
+    t.eq(st, "failed", "empty symbol rejected")
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = -1, volume = 1 })()
+    t.eq(st, "failed", "negative price rejected (never turns into market order)")
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = math.huge, volume = 1 })()
+    t.eq(st, "failed", "inf price rejected")
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1.5 })()
+    t.eq(st, "failed", "fractional volume rejected")
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, flag = "01" })()
+    t.eq(st, "failed", "invalid flag rejected")
+
+    -- Direct order:insert validates args & malformed identity without throwing
+    local o_bad, err_bad = S._order:insert("rb2601", -5, 1, ctp.THOST_FTDC_OF_Open)
+    t.eq(o_bad, nil, "order:insert rejects negative price")
+    t.eq(err_bad, "price must be a non-negative finite number", "order:insert negative price error")
+    local orig_ins = S._trader.order_insert
+    S._trader.order_insert = function () return { FrontID = nil } end
+    o_bad, err_bad = S._order:insert("rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)
+    t.eq(o_bad, nil, "order:insert guards malformed identity")
+    t.eq(err_bad, "order_insert returned invalid order identity", "malformed identity error")
+    S._trader.order_insert = orig_ins
+
+    -- S.place rejects empty/nil symbol, bad slip_ticks, bad opts before querying CTP
+    local qcalls = 0
+    S.query_instrument = function () qcalls = qcalls + 1; return {} end
+    t.eq(select(2, S.place("buy", nil, 1)), "symbol must be a non-empty string", "place nil symbol rejected")
+    t.eq(select(2, S.place("buy", "", 1)), "symbol must be a non-empty string", "place empty symbol rejected")
+    t.eq(select(2, S.place("buy", "rb2601", 1, { slip_ticks = -1 })), "slip_ticks must be a non-negative finite number", "place negative slip_ticks rejected")
+    t.eq(select(2, S.place("buy", "rb2601", 1, { timeout = 0 })), "timeout must be a positive finite number", "place timeout=0 rejected")
+    t.eq(select(2, S.place("buy", "rb2601", 1, "bad")), "opts must be a table", "place non-table opts rejected")
+    t.eq(qcalls, 0, "invalid place args make zero CTP queries")
 end
 
 -- 12. Two-stage timeout: grace expires -> timedout (non-terminal), late fill updates book without double resume

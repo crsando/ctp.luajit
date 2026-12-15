@@ -694,10 +694,87 @@ run_actions = function ()
     end
 end
 
+local function is_finite_number(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function validate_order_args(symbol, price, volume, flag)
+    if type(symbol) ~= "string" or symbol == "" then
+        return "symbol must be a non-empty string"
+    end
+    if not is_finite_number(price) or price < 0 then
+        return "price must be a non-negative finite number"
+    end
+    if not is_finite_number(volume) or volume == 0 or volume % 1 ~= 0 then
+        return "volume must be a non-zero integer"
+    end
+    if type(flag) == "number" then
+        if not is_finite_number(flag) or flag < 0 or flag > 255 or flag % 1 ~= 0 then
+            return "flag must be a char byte or 1-character string"
+        end
+    elseif type(flag) ~= "string" or #flag ~= 1 then
+        return "flag must be a char byte or 1-character string"
+    end
+    return nil
+end
+
+local function parse_trade_opts(opts)
+    if opts == nil then return {}, nil end
+    if type(opts) ~= "table" then
+        return nil, "opts must be a table"
+    end
+    local out = {}
+    if opts.timeout ~= nil then
+        local v = tonumber(opts.timeout)
+        if not is_finite_number(v) or v <= 0 then
+            return nil, "timeout must be a positive finite number"
+        end
+        out.timeout = v
+    end
+    if opts.cancel_timeout ~= nil then
+        local v = tonumber(opts.cancel_timeout)
+        if not is_finite_number(v) or v < 0 then
+            return nil, "cancel_timeout must be a non-negative finite number"
+        end
+        out.cancel_timeout = v
+    end
+    if opts.cancel_retry_ms ~= nil then
+        local v = tonumber(opts.cancel_retry_ms)
+        if not is_finite_number(v) or v <= 0 then
+            return nil, "cancel_retry_ms must be a positive finite number"
+        end
+        out.cancel_retry_ms = v
+    end
+    if opts.max_cancel_retries ~= nil then
+        local v = tonumber(opts.max_cancel_retries)
+        if not is_finite_number(v) or v < 1 or v % 1 ~= 0 then
+            return nil, "max_cancel_retries must be a positive integer"
+        end
+        out.max_cancel_retries = v
+    end
+    if opts.on_settle ~= nil then
+        if type(opts.on_settle) ~= "function" then
+            return nil, "on_settle must be a function"
+        end
+        out.on_settle = opts.on_settle
+    end
+    return out, nil
+end
+
 local order = {
-    -- 发出一笔报单并登记到统一订单状态机，不等待；发不出去或未就绪时返回 nil, err。
+    -- 发出一笔报单并登记到统一订单状态机，不等待；参数错误、发不出去或未就绪时返回 nil, err。
     -- opts 可选：timeout, cancel_timeout, cancel_retry_ms, max_cancel_retries, on_settle
     insert = function (self, symbol, price, volume, flag, opts)
+        local arg_err = validate_order_args(symbol, price, volume, flag)
+        if arg_err then
+            service.log.warn("trader | order insert %s rejected: %s", tostring(symbol), arg_err)
+            return nil, arg_err
+        end
+        local parsed_opts, opt_err = parse_trade_opts(opts)
+        if not parsed_opts then
+            service.log.warn("trader | order insert %s rejected: %s", tostring(symbol), opt_err)
+            return nil, opt_err
+        end
         if status.state ~= "ready" or not trader:is_ready() then
             local err = "trader not ready (" .. tostring(status.state) .. ")"
             service.log.warn("trader | order insert %s refused: %s", tostring(symbol), err)
@@ -712,6 +789,11 @@ local order = {
         if not id then
             service.log.warn("trader | order insert %s failed: %s", tostring(symbol), tostring(err))
             return nil, err
+        end
+        if type(id) ~= "table" or not order_book.make_key(id.FrontID, id.SessionID, id.OrderRef) then
+            local msg = "order_insert returned invalid order identity"
+            service.log.error("trader | order insert %s: %s", tostring(symbol), msg)
+            return nil, msg
         end
         -- 确保 book 知道当前会话（例如未走登录事件的离线测试）
         if not book.session then
@@ -728,11 +810,11 @@ local order = {
             offset = flag,
             price = price,
             volume = math.abs(volume),
-            timeout = opts and opts.timeout,
-            cancel_timeout = opts and opts.cancel_timeout,
-            cancel_retry_ms = opts and opts.cancel_retry_ms,
-            max_cancel_retries = opts and opts.max_cancel_retries,
-            on_settle = opts and opts.on_settle,
+            timeout = parsed_opts.timeout,
+            cancel_timeout = parsed_opts.cancel_timeout,
+            cancel_retry_ms = parsed_opts.cancel_retry_ms,
+            max_cancel_retries = parsed_opts.max_cancel_retries,
+            on_settle = parsed_opts.on_settle,
         }
         book:mark_submitted(o.key, id.RequestID)
         run_actions()
@@ -744,7 +826,7 @@ local order = {
     -- 返回 req_id（>0）或 nil, err。
     cancel = function (self, target)
         local o = type(target) == "string" and book:get(target) or target
-        if not o then
+        if type(o) ~= "table" or not o.key then
             return nil, "unknown order"
         end
         if o.terminal then
@@ -763,50 +845,41 @@ local order = {
         local symbol, price, volume, flag
         local n_args = select("#", ...)
         local args = { ... }
-        local timeout, cancel_timeout, cancel_retry_ms, max_cancel_retries
+        local raw_opts = nil
 
         if n_args == 1 and type(args[1]) == "table" then
             args = args[1]
             symbol, price, volume, flag = args.symbol, args.price, args.volume, args.flag
-            if args.timeout ~= nil then
-                timeout = tonumber(args.timeout)
-                if not timeout or timeout <= 0 then
-                    return "failed", { state = "failed", terminal = true, symbol = symbol, reason = "timeout must be a positive number" }
-                end
-            end
-            if args.cancel_timeout ~= nil then
-                cancel_timeout = tonumber(args.cancel_timeout)
-                if not cancel_timeout or cancel_timeout < 0 then
-                    return "failed", { state = "failed", terminal = true, symbol = symbol, reason = "cancel_timeout must be a non-negative number" }
-                end
-            end
-            cancel_retry_ms = tonumber(args.cancel_retry_ms)
-            max_cancel_retries = tonumber(args.max_cancel_retries)
+            raw_opts = {
+                timeout = args.timeout,
+                cancel_timeout = args.cancel_timeout,
+                cancel_retry_ms = args.cancel_retry_ms,
+                max_cancel_retries = args.max_cancel_retries,
+            }
         elseif n_args == 4 then
             symbol, price, volume, flag = ...
         else
             return "failed", { state = "failed", terminal = true, reason = "invalid args" }
         end
 
-        if not symbol then
-            return "failed", { state = "failed", terminal = true, reason = "no symbol" }
-        elseif type(volume) ~= "number" or volume == 0 then
-            return "failed", { state = "failed", terminal = true, symbol = symbol, reason = "volume must be a non-zero number" }
+        price = price == nil and 0.0 or price
+        flag = flag == nil and ctp.THOST_FTDC_OF_Open or flag
+
+        local arg_err = validate_order_args(symbol, price, volume, flag)
+        if arg_err then
+            return "failed", { state = "failed", terminal = true, symbol = symbol, reason = arg_err }
         end
 
-        price = price or 0.0
-        flag = flag or ctp.THOST_FTDC_OF_Open
+        local parsed_opts, opt_err = parse_trade_opts(raw_opts)
+        if not parsed_opts then
+            return "failed", { state = "failed", terminal = true, symbol = symbol, reason = opt_err }
+        end
 
         local co = service.get_session()
-        local o, err = self:insert(symbol, price, volume, flag, {
-            timeout = timeout,
-            cancel_timeout = cancel_timeout,
-            cancel_retry_ms = cancel_retry_ms,
-            max_cancel_retries = max_cancel_retries,
-            on_settle = function (result, entry)
-                service.resume_session(co, result, entry)
-            end,
-        })
+        parsed_opts.on_settle = function (result, entry)
+            service.resume_session(co, result, entry)
+        end
+        local o, err = self:insert(symbol, price, volume, flag, parsed_opts)
         if not o then
             return "failed", {
                 state = "failed",
@@ -940,8 +1013,16 @@ end
 -- 生成报单计划；positions 可以由调用方给出（nuke 已经查过）
 local function plan(side, symbol, volume, opts, positions)
     if side ~= "buy" and side ~= "sell" then return nil, "side must be buy or sell" end
-    if type(volume) ~= "number" or volume <= 0 or volume % 1 ~= 0 then
+    if type(symbol) ~= "string" or symbol == "" then return nil, "symbol must be a non-empty string" end
+    if not is_finite_number(volume) or volume <= 0 or volume % 1 ~= 0 then
         return nil, "volume must be a positive integer"
+    end
+    if opts.slip_ticks ~= nil and (not is_finite_number(opts.slip_ticks) or opts.slip_ticks < 0) then
+        return nil, "slip_ticks must be a non-negative finite number"
+    end
+    if not opts.dry_run then
+        local _, opt_err = parse_trade_opts(opts)
+        if opt_err then return nil, opt_err end
     end
     local inst, err = instrument(symbol)
     if not inst then return nil, err end
@@ -972,6 +1053,8 @@ local function execute(p, opts)
             volume = p.side == "buy" and leg.volume or -leg.volume,
             timeout = opts.timeout or DEFAULT_TIMEOUT_MS,
             cancel_timeout = opts.cancel_timeout,
+            cancel_retry_ms = opts.cancel_retry_ms,
+            max_cancel_retries = opts.max_cancel_retries,
         }
         if leg.msg ~= "filled" then
             local detail = leg.entry and (leg.entry.reason
@@ -996,6 +1079,7 @@ end
 -- 返回计划表 { side, symbol, volume, exchange, price, legs, closable, market,
 -- ok, error }，每条腿 { offset, volume, msg, entry }；下单前就失败时返回 nil, err。
 function S.place(side, symbol, volume, opts)
+    if opts ~= nil and type(opts) ~= "table" then return nil, "opts must be a table" end
     opts = opts or {}
     if QUERY_ONLY and not opts.dry_run then return nil, "query only" end
     local p, err = plan(side, symbol, volume, opts)
@@ -1008,7 +1092,13 @@ end
 -- 返回每个合约每个方向的结果列表；query_only 时返回 nil, "query only"
 function S.nuke(opts)
     if QUERY_ONLY then return nil, "query only" end
+    if opts ~= nil and type(opts) ~= "table" then return nil, "opts must be a table" end
     opts = opts or {}
+    local _, opt_err = parse_trade_opts(opts)
+    if opt_err then return nil, opt_err end
+    if opts.slip_ticks ~= nil and (not is_finite_number(opts.slip_ticks) or opts.slip_ticks < 0) then
+        return nil, "slip_ticks must be a non-negative finite number"
+    end
     local positions = S.query_position()
     if not positions then return nil, "query_position failed" end
 

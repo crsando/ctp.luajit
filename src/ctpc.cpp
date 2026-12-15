@@ -21,6 +21,7 @@ extern "C" {
 #include "log.h"
 #include "ctp_stdio.h"
 #include "flow.h"
+#include "msgq.h"
 #include "ctpc.h"
 }
 
@@ -277,6 +278,8 @@ int ctp_md_start(ctp_md_t * md) {
 }
 
 int ctp_md_stop(ctp_md_t * md) {
+    if (md == NULL)
+        return 0;
     log_debug("ctp_md_stop");
     // Release API First
     if( _api(md) ) {
@@ -303,6 +306,17 @@ int ctp_md_stop(ctp_md_t * md) {
     md->state = CTPC_MD_DISCONNECTED;
 
     return 1;
+}
+
+void ctp_md_free(ctp_md_t * md) {
+    if (md == NULL)
+        return;
+    ctp_md_stop(md);
+    if (md->mq != NULL) {
+        msgq_delete(md->mq);
+        md->mq = NULL;
+    }
+    free(md);
 }
 
 
@@ -420,6 +434,8 @@ int ctp_trader_start(ctp_trader_t * trader) {
 }
 
 int ctp_trader_stop(ctp_trader_t * trader) {
+    if (trader == NULL)
+        return 0;
     log_debug("ctp_trader_stop");
     if(trader->_api) {
         _api(trader)->RegisterSpi(NULL);
@@ -443,6 +459,17 @@ int ctp_trader_stop(ctp_trader_t * trader) {
     trader->state = CTPC_TRADER_DISCONNECTED;
 
     return 1;
+}
+
+void ctp_trader_free(ctp_trader_t * trader) {
+    if (trader == NULL)
+        return;
+    ctp_trader_stop(trader);
+    if (trader->mq != NULL) {
+        msgq_delete(trader->mq);
+        trader->mq = NULL;
+    }
+    free(trader);
 }
 
 } // end extern "C"

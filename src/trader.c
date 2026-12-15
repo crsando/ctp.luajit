@@ -78,6 +78,8 @@ void ctp_rsp_free(ctp_rsp_t * r) {
 }
 
 int ctp_trader_drain(ctp_trader_t * t) {
+    if (t == NULL || t->mq == NULL)
+        return 0;
     int n = 0;
     ctp_rsp_t * r;
     while ((r = ctp_trader_recv(t, false)) != NULL) {

@@ -259,7 +259,11 @@ do
     t.eq((trader:order_insert("", 3500, 1, ctp.THOST_FTDC_OF_Open)), nil, "empty symbol refused")
     t.eq((trader:order_insert("rb2601", nil, 1, ctp.THOST_FTDC_OF_Open)), nil, "nil price refused")
     t.eq((trader:order_insert("rb2601", 0 / 0, 1, ctp.THOST_FTDC_OF_Open)), nil, "NaN price refused")
+    t.eq((trader:order_insert("rb2601", math.huge, 1, ctp.THOST_FTDC_OF_Open)), nil, "inf price refused")
+    t.eq((trader:order_insert("rb2601", -1, 1, ctp.THOST_FTDC_OF_Open)), nil, "negative price refused")
     t.eq((trader:order_insert("rb2601", 3500, 1.5, ctp.THOST_FTDC_OF_Open)), nil, "fractional volume refused")
+    t.eq((trader:order_insert("rb2601", 3500, math.huge, ctp.THOST_FTDC_OF_Open)), nil, "inf volume refused")
+    t.eq((trader:order_insert(string.rep("x", 100), 3500, 1, ctp.THOST_FTDC_OF_Open)), nil, "oversized symbol refused without throwing")
     t.eq((trader:order_insert("rb2601", 3500, 1, nil)), nil, "nil flag refused")
     t.eq((trader:order_insert("rb2601", 3500, 1, "01")), nil, "multi-char flag refused")
     t.eq((trader:order_insert("rb2601", 3500, 1, 300)), nil, "out-of-range byte flag refused")
@@ -376,12 +380,16 @@ do
     t.eq(#ffi.string(c_md.front_addr), ffi.sizeof(c_md.front_addr) - 1, "ctp_md_init bounds front_addr")
     t.eq(#ffi.string(c_md.broker), ffi.sizeof(c_md.broker) - 1, "ctp_md_init bounds broker")
     t.eq(#ffi.string(c_md.user), ffi.sizeof(c_md.user) - 1, "ctp_md_init bounds user")
+    C.ctp_md_free(c_md)
+    C.ctp_md_free(nil)
 
     local c_tr = C.ctp_trader_init(nil, "tcp://127.0.0.1:1", "9999", "u", "p",
         string.rep("a", 100), string.rep("c", 100))
     t.eq(c_tr ~= nil, true, "ctp_trader_init(NULL, ...) allocates")
     t.eq(#ffi.string(c_tr.app_id), ffi.sizeof(c_tr.app_id) - 1, "ctp_trader_init bounds app_id")
     t.eq(#ffi.string(c_tr.auth_code), ffi.sizeof(c_tr.auth_code) - 1, "ctp_trader_init bounds auth_code")
+    C.ctp_trader_free(c_tr)
+    C.ctp_trader_free(nil)
 
     -- oversized CTPC_FLOW_DIR must fail cleanly instead of overflowing stack buffer
     pcall(ffi.cdef, "int setenv(const char *name, const char *value, int overwrite); int unsetenv(const char *name);")
@@ -401,11 +409,23 @@ do
     ffi.C.unsetenv("CTPC_FLOW_DIR")
     t.eq(rc_bad, 0, "failed SDK load returns 0 from ctp_trader_start")
     t.eq(bad_tr._flow == nil, true, "failed SDK load leaves _flow NULL")
+    C.ctp_trader_free(bad_tr)
     local ls = io.popen("ls -A " .. tmp_flow .. "/ctp_trader/9999/flowfail 2>/dev/null")
     local leftover = ls and ls:read("*a") or ""
     if ls then ls:close() end
     t.eq(leftover, "", "failed SDK load leaves no per-instance flow subdir")
     os.execute("rm -rf " .. tmp_flow)
+
+    -- ffi.gc finalizers on Collector and Trader run cleanly on collection (including queued messages)
+    for _ = 1, 8 do
+        local gc_col = ctp.new_collector { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "gc" }
+        C.ctp_md_send(gc_col.md, C.ctp_rsp_new("OnRtnDepthMarketData", "", -1, true, nil, 0, nil, 0))
+        local gc_tr = ctp.new_trader { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "gc", pass = "p" }
+        C.ctp_trader_send(gc_tr.trader, C.ctp_rsp_new("OnRtnOrder", "", 1, true, nil, 0, nil, 0))
+    end
+    collectgarbage("collect")
+    collectgarbage("collect")
+    t.eq(true, true, "ffi.gc collected Collector and Trader cleanly")
 end
 
 t.done()

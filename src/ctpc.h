@@ -79,6 +79,8 @@ int ctp_md_unsubscribe(ctp_md_t * md, char * symbols[], int num);
 int ctp_md_start(ctp_md_t * md);
 // Release the API and free every queued message.
 int ctp_md_stop(ctp_md_t * md);
+// Stop if running, destroy the message queue and free md. Safe on NULL.
+void ctp_md_free(ctp_md_t * md);
 
 // Messages, in arrival order:
 //   OnFrontConnected      no field
@@ -158,6 +160,8 @@ ctp_trader_t * ctp_trader_init(ctp_trader_t * trader, const char front_addr[], c
 int ctp_trader_start(ctp_trader_t * trader);
 // Release the API and free every queued message.
 int ctp_trader_stop(ctp_trader_t * trader);
+// Stop if running, destroy the message queue and free trader. Safe on NULL.
+void ctp_trader_free(ctp_trader_t * trader);
 
 // Build a message in one allocation: field and rsp_info are copied right after
 // the header, so ctp_rsp_free releases all of it. field / rsp_info may be NULL.
