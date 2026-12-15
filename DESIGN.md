@@ -137,6 +137,24 @@ lib/<CTP_VER>/                         CTP SDK
 - 边界说明：路径最终长度仍受限于 256 字节（含末尾 `/` 与 `\0`，满足 CTP SDK 内部缓冲限制）；
   不建议将 `CTPC_FLOW_DIR` 指向 NFS；同账号多进程仍受柜台并发会话上限、查询频控与多写端持仓竞态约束。
 
+### 2.9 统一订单状态机（Sans-I/O）与两阶段超时 ✅
+
+- 将订单完整生命周期统一收口到纯 Lua 状态机 [`lua/ctp/order_book.lua`](lua/ctp/order_book.lua)
+  （状态覆盖 `pending` / `submitted` / `working` / `canceling` / `cancel_timeout` 以及四个终态
+  `filled` / `canceled` / `rejected` / `failed`），移除 `trader.lua` 外挂的独立 `waiters` 表。
+- 区分两个正交标记：
+  - `terminal`：交易所/柜台确定终态，进入后永不回退；
+  - `settled`：向调用方交付结果的幂等标记（进入终态、撤单宽限超时、`S.stop()` 或跨日 `on_login` 重置时
+    至多触发一次）。`cancel_timeout` 仅置 `settled = true`、保持 `terminal = false`，晚到的
+    `OnRtnOrder` / `OnRtnTrade` 仍能继续修正账本至终态且不重复唤醒协程。
+- 状态机通过 `book:drain_actions()` 吐出纯数据动作（`set_timer` / `clear_timer` / `send_cancel` / `settle`），
+  [`lua/ctp/templates/trader.lua`](lua/ctp/templates/trader.lua) 仅作为薄执行器将动作落地到
+  libuv 定时器、`trader:order_cancel` 和订单自身的 `on_settle` 回调，`order:trade` 退化为薄 `await` 包装。
+- 两阶段超时与有限重试：主 `timeout` 到期进入 `canceling` 并发起撤单；撤单发送成功（`rc > 0`）后绝不重发，
+  仅在 `cancel_timeout`（默认 3000ms，支持 `0` 立即返回）内等待终态回报；仅对同步/瞬态发送失败
+  （`-1` 网络、`-2` 未处理过多、`-3` 频控或断线未就绪）在宽限期内按 `cancel_retry_ms`（默认 500ms）
+  最多重试 `max_cancel_retries`（默认 3 次），超时后以 `"timedout"` 唤醒调用方，消除协程永久挂起风险。
+
 ## 3. 已知问题与待处理清单
 
 编号沿用审阅时的编号，便于对照。
@@ -184,9 +202,10 @@ lib/<CTP_VER>/                         CTP SDK
 - ✅ 回调容错与边界：`trader` 模板 `on_idle` 已用 `pcall` 隔离单条消息异常；`collector` 的 `on_tick` 已记录错误日志，且 `OnRtnDepthMarketData` 补上 `rsp.field == nil` 防护。
 - ✅ FFI 与订单簿边界修复：`totable` 使用 `strnlen` 按字段定长上限读取字符串；`new_collector` / `new_trader` 先校验参数并解析 provider 库再分配 C 对象；`subscribe({})` / `unsubscribe({})` 返回 `CTPC_E_INVALID`；`Trader:order_insert` 校验 `symbol`/`price`/`volume`/`flag`，`Trader:stop` 清理 `session` 与 `pending_passwords`；`ctp.gbk` 输出缓冲扩大为 `n * 3` 覆盖 GB18030 单字节 `0x80` 扩为 3 字节 UTF-8；`ctp.order_book` 中 `OSS_CancelRejected` 不再掩盖同条回报携带的终态 `OrderStatus`，并在进入终态时清理 `pending_cancels`。
 - ✅ GBK 统一在 `cast_rsp` 转换。
-- [ ] **`trader` 模板 `stop_trader()` / `OnFrontDisconnected` 清理顺序**：`stop_trader()` 应先 `set_state("stopped")`、`query.timer:stop()`、`trader:stop()`，再中止队列中**全部**待处理查询（当前先 `abort_inflight` 会触发 `process()` 启动定时器，且排队查询需干等 10s 超时）；`OnFrontDisconnected` 同理应先切状态再 abort；`S.quit()` 需关闭 `query.timer`。
-- [ ] **`order:trade` 超时撤单兜底**：超时回调发 `cancel` 失败、被拒或断线时等待协程可能永久挂起，需增加失败/二次超时唤醒机制。
-- [ ] **`trader` 模板 `instruments` 缓存跨交易日未清理**：`S._book:on_login` 切日返回 `true` 时应同步清空 `instruments` 缓存。
+- ✅ `trader` 模板 `stop_trader()` / `OnFrontDisconnected` 清理顺序与 `query.timer`：`stop_trader()` 改为先 `set_state("stopped")`、停 `query.timer`、`trader:stop()`，再一次性中止队头及全部排队查询（`query:abort_all`）并由 `book:on_stop()` 结算订单；`OnFrontDisconnected` 先切状态并停 `query.timer` 再 `abort_inflight`；`S.quit()` 关闭 `query.timer`。
+- ✅ 统一订单状态机与两阶段超时兜底（见 2.9）：移除独立 `waiters` 表，`order:insert` 补上就绪状态校验与 `pcall` 防护，`order:trade` 校验 `timeout > 0` / `cancel_timeout >= 0`，两阶段超时 + 瞬态撤单失败有限重试保证协程不永久挂起。
+- ✅ `trader` 模板 `instruments` 缓存跨交易日重置：`OnRspUserLogin` 切交易日时清空 `instruments` 并通过 `book:on_login` 结算残留订单。
+- [ ] **`S.place` / `S.nuke` 并发互斥（按需）**：多协程并发调 `place`/`nuke` 会看到同一份旧持仓，当前暂未加串行锁。
 - [ ] **模板扩展点与可测试性**：`ctp.templates.trader` 仍在 require 时产生副作用且缺少正式事件钩子（如 `on_rtn_trade` / `on_login`、自定义报单字段入口），导致 `examples/follow/{source,follower}.lua` 需 monkey-patch `S._book`。
 - [ ] **热路径优化（低优先级）**：每个 tick 都 `totable` 全部字段，若后续高频场景成为瓶颈可按需惰性读取。
 - [ ] **示例与仓库杂项**：`examples/pos.lua` 补上 `service.call("trader", "start")` 返回值检查；清理或忽略根目录未跟踪的临时数据文件 `ctp_tick_20261104_am.csv`。

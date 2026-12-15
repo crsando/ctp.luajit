@@ -41,22 +41,34 @@ local service = {
 package.loaded["service"] = service
 
 -- Load a fresh copy of the template with the given extra config; the
--- template reads config once at load time.
+-- template reads config once at load time. By default brings the template to
+-- "ready" state (pass { started = false } to leave it stopped).
 local function load_trader(extra)
+    local started = true
     local config = { server = { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p" } }
-    for k, v in pairs(extra or {}) do config[k] = v end
+    for k, v in pairs(extra or {}) do
+        if k == "started" then
+            started = v
+        else
+            config[k] = v
+        end
+    end
     service.config = config
     package.loaded["ctp.templates.trader"] = nil
     local S = require "ctp.templates.trader"
     local trader = S._trader
 
-    -- rec.fail: the error the next inserts fail with, as trader:order_insert
-    -- does when the request cannot be sent
-    local rec = { inserts = {}, cancels = {}, inbox = {} }
+    -- rec.fail: error the next inserts fail with
+    -- rec.insert_throw: Lua error thrown by trader:order_insert
+    -- rec.cancel_rc / rec.cancel_err: override trader:order_cancel return
+    local rec = { inserts = {}, cancels = {}, inbox = {}, ready = started }
     local ref = 0
     local next_req = 100
+    trader.start = function (self) return self end
+    trader.is_ready = function () return rec.ready end
     trader.order_insert = function (self, symbol, price, volume, flag)
         rec.inserts[#rec.inserts + 1] = { symbol = symbol, price = price, volume = volume, flag = flag }
+        if rec.insert_throw then error(rec.insert_throw) end
         if rec.fail then return nil, rec.fail end
         ref = ref + 1
         next_req = next_req + 1
@@ -67,11 +79,27 @@ local function load_trader(extra)
     end
     trader.order_cancel = function (self, o)
         rec.cancels[#rec.cancels + 1] = o
+        if rec.cancel_rc ~= nil then
+            return rec.cancel_rc, rec.cancel_err
+        end
         next_req = next_req + 1
         return next_req
     end
-    trader.stop = function (self) return self end
+    trader.stop = function (self) rec.ready = false; return self end
     trader.recv = function () return table.remove(rec.inbox, 1) end
+
+    if started then
+        local co = coroutine.create(function () S.start() end)
+        assert(coroutine.resume(co))
+        rec.inbox[#rec.inbox + 1] = {
+            func_name = "OnRspUserLogin", req_id = 1, is_last = true,
+            field = { FrontID = 1, SessionID = 2, TradingDay = "20261102", UserID = "000001", MaxOrderRef = "0" },
+        }
+        rec.inbox[#rec.inbox + 1] = { func_name = "OnRspSettlementInfoConfirm", req_id = 2, is_last = true }
+        service.on_idle()
+        assert(coroutine.status(co) == "dead")
+        timers = {}
+    end
     return S, rec
 end
 
@@ -300,9 +328,9 @@ end
 
 -- 6d. S.query_order returns the full list (not just the first row)
 do
-    local S, rec = load_trader()
+    local S, rec = load_trader { started = false }
     S._trader.start = function (self) return self end
-    S._trader.is_ready = function () return true end
+    rec.ready = true
     local started = spawn(S.start)
     rec.inbox[#rec.inbox + 1] = { func_name = "OnRspSettlementInfoConfirm", req_id = 1, is_last = true }
     service.on_idle()
@@ -466,6 +494,178 @@ do
 
     S.query_position = function () return nil end
     t.eq(select(2, S.nuke()), "query_position failed", "nuke: query failure")
+end
+
+-- 11. Readiness guard, pcall safety, and timeout argument validation
+do
+    local S, rec = load_trader { started = false }
+    local st, entry = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)()
+    t.eq(st, "failed", "trade refused when stopped")
+    t.eq(entry and entry.reason, "trader not ready (stopped)", "stopped reason")
+    t.eq(#rec.inserts, 0, "no insert when stopped")
+
+    -- Connected then disconnected: refuse stale-session orders
+    S, rec = load_trader()
+    rec.ready = false
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnFrontDisconnected", req_id = -1, is_last = true,
+        rsp_info = { ErrorID = 0x1001, ErrorMsg = "network" } }
+    service.on_idle()
+    st, entry = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)()
+    t.eq(st, "failed", "trade refused when disconnected")
+    t.eq(entry and entry.reason, "trader not ready (disconnected)", "disconnected reason")
+    t.eq(#rec.inserts, 0, "no insert when disconnected")
+
+    -- Reconnected: order_insert throwing Lua error is caught by pcall
+    rec.ready = true
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspSettlementInfoConfirm", req_id = 3, is_last = true }
+    service.on_idle()
+    rec.insert_throw = "InstrumentID too long"
+    st, entry = spawn(S.trade, "rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open)()
+    t.eq(st, "failed", "thrown error caught by pcall")
+    t.eq(entry and entry.reason:find("InstrumentID too long", 1, true) ~= nil, true, "pcall error surfaced")
+    rec.insert_throw = nil
+
+    -- Invalid timeout / cancel_timeout
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 0 })()
+    t.eq(st, "failed", "timeout=0 rejected")
+    st, entry = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 500, cancel_timeout = -1 })()
+    t.eq(st, "failed", "negative cancel_timeout rejected")
+end
+
+-- 12. Two-stage timeout: grace expires -> timedout (non-terminal), late fill updates book without double resume
+do
+    local S, rec = load_trader()
+    timers = {}
+    local wait, co = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 3000 })
+    t.eq(#timers, 1, "fill timer armed")
+    t.eq(timers[1].ms, 500, "fill timer 500ms")
+
+    timers[1]:fire()
+    t.eq(#rec.cancels, 1, "cancel sent on fill timeout")
+    t.eq(S.order("1:2:1").state, "canceling", "state enters canceling")
+    t.eq(#timers, 2, "grace timer armed")
+    t.eq(timers[2].ms, 3000, "grace timer 3000ms")
+    t.eq(coroutine.status(co), "suspended", "still waiting during grace")
+
+    -- Grace timer expires with no response
+    timers[2]:fire()
+    local state, o = wait()
+    t.eq(state, "timedout", "grace expiry wakes coroutine with timedout")
+    t.eq(o.state, "cancel_timeout", "order state is cancel_timeout")
+    t.eq(o.terminal, false, "order remains non-terminal")
+    t.eq(o.settled, true, "order is settled")
+
+    -- Late AllTraded arrives: updates book to filled without double-resuming dead coroutine
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded, VolumeTraded = 1 }) }
+    service.on_idle()
+    t.eq(o.state, "filled", "late fill updates timedout order to filled")
+    t.eq(o.terminal, true, "now terminal")
+end
+
+-- 13. Cancel deferred during disconnect -> retried after reconnect -> canceled cleanly
+do
+    local S, rec = load_trader()
+    timers = {}
+    local wait, co = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 3000, cancel_retry_ms = 500, max_cancel_retries = 3 })
+
+    -- Disconnect before fill timeout fires
+    rec.ready = false
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnFrontDisconnected", req_id = -1, is_last = true,
+        rsp_info = { ErrorID = 0x1001, ErrorMsg = "disconnect" } }
+    service.on_idle()
+
+    -- Fill timeout fires while disconnected: cancel deferred, retry timer 500ms armed
+    timers[1]:fire()
+    t.eq(#rec.cancels, 0, "cancel not sent while disconnected")
+    t.eq(#timers, 2, "retry timer armed")
+    t.eq(timers[2].ms, 500, "retry timer 500ms")
+    t.eq(S.order("1:2:1").last_cancel_error.reason, "trader not ready (disconnected)", "defer reason recorded")
+    t.eq(coroutine.status(co), "suspended", "waits for retry")
+
+    -- Reconnect before retry fires
+    rec.ready = true
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspSettlementInfoConfirm", req_id = 3, is_last = true }
+    service.on_idle()
+
+    -- Retry timer fires -> cancel sent -> grace timer armed for remaining 2500ms
+    timers[2]:fire()
+    t.eq(#rec.cancels, 1, "cancel sent on retry after reconnect")
+    t.eq(#timers, 3, "grace timer armed after retry succeeded")
+    t.eq(timers[3].ms, 2500, "remaining grace 2500ms")
+
+    -- Canceled arrives -> wakes cleanly and closes grace timer
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRtnOrder",
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_Canceled }) }
+    service.on_idle()
+    t.eq(wait(), "canceled", "order finishes as canceled after reconnect retry")
+    t.eq(timers[3].active, false, "grace timer closed on cancel")
+end
+
+-- 14. Transient cancel rate limit -> exhaust retries -> grace expires -> timedout; cancel_timeout=0 immediate
+do
+    local S, rec = load_trader()
+    timers = {}
+    rec.cancel_rc = ctp.CTPC_E_RATE
+    rec.cancel_err = "too many requests per second"
+
+    local wait = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 1500, cancel_retry_ms = 500, max_cancel_retries = 2 })
+    timers[1]:fire() -- attempt 1 fails (-3) -> retry 500ms
+    t.eq(#rec.cancels, 1, "attempt 1 sent")
+    t.eq(timers[2].ms, 500, "retry timer 500ms")
+    timers[2]:fire() -- attempt 2 fails (-3), max retries=2 -> grace 1000ms
+    t.eq(#rec.cancels, 2, "attempt 2 sent")
+    t.eq(timers[3].ms, 1000, "grace timer 1000ms after retries exhausted")
+    timers[3]:fire() -- grace expires -> timedout
+    local state, o = wait()
+    t.eq(state, "timedout", "timedout after cancel retries exhausted")
+    t.eq(o.last_cancel_error.error_id, ctp.CTPC_E_RATE, "last_cancel_error keeps CTPC_E_RATE")
+
+    -- cancel_timeout = 0 sends cancel and returns timedout immediately
+    rec.cancel_rc = nil
+    timers = {}
+    local wait0 = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 0 })
+    timers[1]:fire()
+    t.eq(wait0(), "timedout", "cancel_timeout=0 returns timedout immediately")
+    t.eq(#timers, 1, "no grace timer armed when cancel_timeout=0")
+end
+
+-- 15. Trading-day rollover clears instruments cache and settles lingering orders
+do
+    local S, rec = load_trader()
+    local qcount = 0
+    S.query_instrument = function (symbol)
+        qcount = qcount + 1
+        return { InstrumentID = symbol, ExchangeID = "CFFEX", PriceTick = 0.2 }
+    end
+    S.query_position = function () return {} end
+    S.query_depth_market_data = function ()
+        return { BidPrice1 = 3965.8, AskPrice1 = 3966.2, LastPrice = 3966,
+                 UpperLimitPrice = DBL_MAX, LowerLimitPrice = DBL_MAX }
+    end
+
+    S.place("buy", "IF2611", 1, { dry_run = true })
+    S.place("buy", "IF2611", 1, { dry_run = true })
+    t.eq(qcount, 1, "instrument cached on same trading day")
+
+    timers = {}
+    local wait = spawn(S.trade, { symbol = "rb2601", price = 3500, volume = 1, timeout = 5000 })
+
+    -- New trading day login resets book, settles lingering order, clears instruments cache
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspUserLogin", req_id = 10, is_last = true,
+        field = { FrontID = 1, SessionID = 9, TradingDay = "20261103", UserID = "000001", MaxOrderRef = "0" },
+    }
+    service.on_idle()
+
+    t.eq(wait(), "stopped", "rollover settles lingering order")
+    t.eq(timers[1].active, false, "rollover cancels lingering order timer")
+    S.place("buy", "IF2611", 1, { dry_run = true })
+    t.eq(qcount, 2, "instrument cache cleared on new trading day")
 end
 
 t.done()

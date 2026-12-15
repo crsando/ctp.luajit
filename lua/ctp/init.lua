@@ -127,6 +127,13 @@ end
 --
 -- request results
 --
+M.CTPC_E_NETWORK     = C.CTPC_E_NETWORK
+M.CTPC_E_PENDING     = C.CTPC_E_PENDING
+M.CTPC_E_RATE        = C.CTPC_E_RATE
+M.CTPC_E_NOT_STARTED = C.CTPC_E_NOT_STARTED
+M.CTPC_E_INVALID     = C.CTPC_E_INVALID
+M.CTPC_E_UNKNOWN     = C.CTPC_E_UNKNOWN
+
 local errors = {
     [C.CTPC_E_NETWORK] = "network failure",
     [C.CTPC_E_PENDING] = "too many pending requests",

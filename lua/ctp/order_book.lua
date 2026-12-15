@@ -1,34 +1,43 @@
--- ctp.order_book: pure-Lua order state machine and day ledger.
+-- ctp.order_book: pure-Lua unified order state machine and day ledger.
 --
--- No service, no libuv, no FFI: plain tables in, state transitions out, so
--- every CTP callback ordering and edge case can be tested offline.
+-- No service, no libuv, no FFI: plain tables and events in, state transitions
+-- and effect actions out, so every CTP callback ordering, two-stage timeout,
+-- cancel retry and stop/rollover edge case can be tested offline.
 -- Design rationale and surveyed pitfalls: docs/research-order-state.md.
 --
 -- States:
---   non-terminal: "pending" -> "submitted" -> "working"
---   terminal:     "filled" | "canceled" | "rejected" | "failed"
+--   active:         "pending" -> "submitted" -> "working" -> "canceling"
+--   uncertain:      "cancel_timeout" (settled = true, terminal = false; late
+--                   OnRtnOrder / OnRtnTrade still updates to a terminal state)
+--   terminal:       "filled" | "canceled" | "rejected" | "failed"
 --
--- A terminal state is entered at most once and never regresses; late trades
--- and status updates still enrich the record without firing another transition.
--- Terminal orders stay in the ledger until the trading day rolls over so
--- RESTART replays and duplicate error callbacks stay idempotent.
+-- Two orthogonal lifecycle flags:
+--   terminal: true once an exchange/counter final state is reached; never regresses.
+--   settled:  true once the caller has been notified (terminal, cancel_timeout,
+--             stop or trading-day reset); fires at most once per order.
+--
+-- Effect actions queued by transitions (retrieved via book:drain_actions()):
+--   { type = "set_timer",   key = key, ms = ms }
+--   { type = "clear_timer", key = key }
+--   { type = "send_cancel", key = key, order = order }
+--   { type = "settle",      key = key, order = order, result = result }
 
 local M = {}
 
 -- CTP OrderStatus (THOST_FTDC_OST_*)
-local OST_AllTraded            = string.byte("0")
-local OST_PartTradedQueueing   = string.byte("1")
+local OST_AllTraded             = string.byte("0")
+local OST_PartTradedQueueing    = string.byte("1")
 local OST_PartTradedNotQueueing = string.byte("2")
-local OST_NoTradeQueueing      = string.byte("3")
-local OST_NoTradeNotQueueing   = string.byte("4")
-local OST_Canceled             = string.byte("5")
-local OST_Unknown              = string.byte("a")
-local OST_NotTouched           = string.byte("b")
-local OST_Touched              = string.byte("c")
+local OST_NoTradeQueueing       = string.byte("3")
+local OST_NoTradeNotQueueing    = string.byte("4")
+local OST_Canceled              = string.byte("5")
+local OST_Unknown               = string.byte("a")
+local OST_NotTouched            = string.byte("b")
+local OST_Touched               = string.byte("c")
 
 -- CTP OrderSubmitStatus (THOST_FTDC_OSS_*)
-local OSS_InsertRejected       = string.byte("4")
-local OSS_CancelRejected       = string.byte("5")
+local OSS_InsertRejected        = string.byte("4")
+local OSS_CancelRejected        = string.byte("5")
 
 local TERMINAL = {
     filled = true,
@@ -38,6 +47,9 @@ local TERMINAL = {
 }
 
 M.TERMINAL = TERMINAL
+M.DEFAULT_CANCEL_TIMEOUT_MS = 3000
+M.DEFAULT_CANCEL_RETRY_MS = 500
+M.DEFAULT_MAX_CANCEL_RETRIES = 3
 
 local function trim(s)
     if type(s) ~= "string" then return "" end
@@ -95,18 +107,69 @@ local function format_rsp_error(rsp_info)
     return rsp_info.ErrorID, tostring(rsp_info.ErrorID)
 end
 
+local function emit(self, act)
+    local q = self._actions
+    q[#q + 1] = act
+end
+
+local function arm_timer(self, order, phase, ms)
+    order.timer_phase = phase
+    order.timer_ms = ms
+    emit(self, { type = "set_timer", key = order.key, ms = ms })
+end
+
+local function disarm_timer(self, order)
+    if order.timer_phase ~= nil then
+        order.timer_phase = nil
+        order.timer_ms = nil
+        emit(self, { type = "clear_timer", key = order.key })
+    end
+end
+
+-- Deliver the caller-facing result at most once, stopping any active timer first.
+local function settle(self, order, result)
+    disarm_timer(self, order)
+    if order.settled then return false end
+    order.settled = true
+    order.settle_result = result
+    emit(self, { type = "settle", key = order.key, order = order, result = result })
+    return true
+end
+
+local function clear_terminal_indexes(self, order)
+    if order.req_id ~= nil then
+        self.by_req[order.req_id] = nil
+    end
+    for req_id, key in pairs(self.pending_cancels) do
+        if key == order.key then
+            self.pending_cancels[req_id] = nil
+        end
+    end
+end
+
 -- Transition order to new_state. Returns true iff this call moved the order
 -- into a terminal state for the first time.
-local function transition(order, new_state, reason, error_id)
+local function transition(self, order, new_state, reason, error_id)
     if order.terminal then return false end
     order.state = new_state
     if reason ~= nil and reason ~= "" then order.reason = reason end
     if error_id ~= nil then order.error_id = error_id end
     if TERMINAL[new_state] then
         order.terminal = true
+        clear_terminal_indexes(self, order)
+        settle(self, order, new_state)
         return true
     end
     return false
+end
+
+-- Enter non-terminal "cancel_timeout" state and settle the caller with "timedout".
+-- Keeps order.terminal == false so late OnRtnOrder / OnRtnTrade still updates it.
+local function finish_cancel_timeout(self, order)
+    if order.terminal then return false end
+    order.state = "cancel_timeout"
+    order.cancel_remaining_ms = 0
+    return settle(self, order, "timedout")
 end
 
 local Book = {}
@@ -122,10 +185,32 @@ function M.new()
         trades_seen = {}, -- trade_key -> true
         orphan_trades = {}, -- sys_key -> { field, ... }
         pending_cancels = {}, -- cancel req_id -> key
+        _actions = {}, -- pending effect actions for the driver
     }, Book)
 end
 
--- Clear all per-day state.
+-- Return and clear all pending effect actions emitted since the last drain.
+function Book:drain_actions()
+    local actions = self._actions
+    if #actions == 0 then return actions end
+    self._actions = {}
+    return actions
+end
+
+-- Settle every unsettled order (e.g. on service stop or trading-day rollover)
+-- without falsifying exchange terminal state.
+function Book:on_stop(reason)
+    reason = reason or "stopped"
+    for _, order in pairs(self.orders) do
+        if not order.settled then
+            settle(self, order, reason)
+        else
+            disarm_timer(self, order)
+        end
+    end
+end
+
+-- Clear all per-day state (preserving any queued actions from on_stop).
 function Book:reset(trading_day)
     self.trading_day = trading_day
     self.orders = {}
@@ -137,12 +222,13 @@ function Book:reset(trading_day)
 end
 
 -- Record the current login session; resets the ledger if the trading day
--- rolled over. Returns true when a reset took place.
+-- rolled over (settling any lingering orders first). Returns true on reset.
 function Book:on_login(front_id, session_id, trading_day)
     self.session = { front_id = front_id, session_id = session_id }
     local day = trim(trading_day)
     if day ~= "" then
         if self.trading_day ~= nil and self.trading_day ~= day then
+            self:on_stop("stopped")
             self:reset(day)
             return true
         end
@@ -151,11 +237,24 @@ function Book:on_login(front_id, session_id, trading_day)
     return false
 end
 
--- Register a local order before sending ReqOrderInsert (state "pending").
--- meta: front_id, session_id, order_ref, symbol, direction, offset, price, volume.
+-- Register a local order before/at ReqOrderInsert (state "pending").
+-- meta: front_id, session_id, order_ref, symbol, direction, offset, price, volume,
+--       and optional timeout, cancel_timeout, cancel_retry_ms, max_cancel_retries, on_settle.
 function Book:create(meta)
     local key = assert(M.make_key(meta.front_id, meta.session_id, meta.order_ref),
         "order_book.create: front_id, session_id and order_ref required")
+    local timeout_ms = (type(meta.timeout) == "number" and meta.timeout > 0) and meta.timeout or nil
+    local cancel_timeout_ms = meta.cancel_timeout
+    if cancel_timeout_ms == nil then
+        cancel_timeout_ms = M.DEFAULT_CANCEL_TIMEOUT_MS
+    elseif type(cancel_timeout_ms) ~= "number" or cancel_timeout_ms < 0 then
+        cancel_timeout_ms = M.DEFAULT_CANCEL_TIMEOUT_MS
+    end
+    local cancel_retry_ms = (type(meta.cancel_retry_ms) == "number" and meta.cancel_retry_ms > 0)
+        and meta.cancel_retry_ms or M.DEFAULT_CANCEL_RETRY_MS
+    local max_cancel_retries = (type(meta.max_cancel_retries) == "number" and meta.max_cancel_retries >= 1)
+        and math.floor(meta.max_cancel_retries) or M.DEFAULT_MAX_CANCEL_RETRIES
+
     local order = {
         key = key,
         front_id = meta.front_id,
@@ -176,6 +275,8 @@ function Book:create(meta)
         trades = {},
         state = "pending",
         terminal = false,
+        settled = false,
+        settle_result = nil,
         reason = nil,
         error_id = nil,
         status_msg = nil,
@@ -184,12 +285,24 @@ function Book:create(meta)
         last_cancel_error = nil,
         is_local = true,
         raw = nil,
+        -- timeout & cancel state machine fields
+        timeout_ms = timeout_ms,
+        cancel_timeout_ms = cancel_timeout_ms,
+        cancel_retry_ms = cancel_retry_ms,
+        max_cancel_retries = max_cancel_retries,
+        timer_phase = nil, -- nil | "fill" | "cancel_retry" | "cancel_grace"
+        timer_ms = nil,
+        cancel_remaining_ms = nil, -- non-nil once timeout-driven cancel phase starts
+        cancel_sent = false,
+        cancel_attempts = 0,
+        on_settle = meta.on_settle,
     }
     self.orders[key] = order
     return order
 end
 
 -- Record that ReqOrderInsert was accepted by the SDK with req_id.
+-- Arms the primary fill timer when the order was created with a timeout.
 function Book:mark_submitted(key, req_id)
     local order = self.orders[key]
     if not order then return nil, false end
@@ -202,34 +315,124 @@ function Book:mark_submitted(key, req_id)
     if not order.terminal and order.state == "pending" then
         order.state = "submitted"
     end
+    if not order.terminal and not order.settled and order.timeout_ms and order.timer_phase == nil then
+        arm_timer(self, order, "fill", order.timeout_ms)
+    end
     return order, false
-end
-
-local function clear_terminal_indexes(self, order)
-    if order.req_id ~= nil then
-        self.by_req[order.req_id] = nil
-    end
-    for req_id, key in pairs(self.pending_cancels) do
-        if key == order.key then
-            self.pending_cancels[req_id] = nil
-        end
-    end
 end
 
 -- Record that ReqOrderInsert failed locally before reaching the front.
 function Book:mark_failed(key, reason, error_id)
     local order = self.orders[key]
     if not order then return nil, false end
-    local became = transition(order, "failed", reason, error_id)
-    if became then clear_terminal_indexes(self, order) end
+    local became = transition(self, order, "failed", reason, error_id)
     return order, became
 end
 
--- Associate an outbound ReqOrderAction request id with its target order key.
+-- Low-level helper: associate an outbound ReqOrderAction request id with its
+-- target order key without mutating order.state (kept for direct unit tests).
 function Book:register_cancel(cancel_req_id, key)
     if cancel_req_id ~= nil and key ~= nil then
         self.pending_cancels[cancel_req_id] = key
     end
+end
+
+-- Record that ReqOrderAction was accepted by the SDK with cancel_req_id.
+-- Moves active orders into "canceling" and, during timeout-cancel flow,
+-- switches from retrying to waiting out the remaining grace window.
+function Book:on_cancel_sent(key, cancel_req_id)
+    local order = self.orders[key]
+    if not order then return nil end
+    if cancel_req_id ~= nil and not order.terminal then
+        self.pending_cancels[cancel_req_id] = key
+    end
+    order.cancel_sent = true
+    if not order.terminal then
+        if order.state == "pending" or order.state == "submitted"
+            or order.state == "working" or order.state == "cancel_timeout" then
+            order.state = "canceling"
+        end
+        if order.cancel_remaining_ms ~= nil and not order.settled then
+            if order.cancel_remaining_ms <= 0 then
+                finish_cancel_timeout(self, order)
+            else
+                arm_timer(self, order, "cancel_grace", order.cancel_remaining_ms)
+            end
+        end
+    end
+    return order
+end
+
+-- Record that ReqOrderAction failed synchronously before reaching the counter.
+-- During timeout-cancel flow, schedules a bounded retry for transient failures
+-- (network/rate/pending/reconnecting) or settles promptly on non-retryable ones.
+function Book:on_cancel_send_failed(key, reason, retryable, error_id)
+    local order = self.orders[key]
+    if not order then return nil end
+    order.last_cancel_error = { error_id = error_id, reason = tostring(reason) }
+    if order.terminal or order.settled then return order end
+    if order.cancel_remaining_ms == nil then return order end
+
+    local rem = order.cancel_remaining_ms
+    if rem <= 0 or not retryable then
+        finish_cancel_timeout(self, order)
+    elseif order.cancel_attempts < order.max_cancel_retries then
+        local delay = math.min(order.cancel_retry_ms, rem)
+        arm_timer(self, order, "cancel_retry", delay)
+    else
+        -- Retries exhausted; wait out the remainder of the grace window in case
+        -- a reconnect or late OnRtnOrder completes the order.
+        arm_timer(self, order, "cancel_grace", rem)
+    end
+    return order
+end
+
+-- Drive timeout & cancel-retry transitions when the order's armed timer fires.
+function Book:on_timer(key)
+    local order = self.orders[key]
+    if not order then return nil end
+    local phase = order.timer_phase
+    local elapsed = order.timer_ms or 0
+    order.timer_phase = nil
+    order.timer_ms = nil
+
+    if order.terminal or order.settled or phase == nil then
+        return order
+    end
+
+    if phase == "fill" then
+        order.state = "canceling"
+        order.cancel_remaining_ms = order.cancel_timeout_ms
+        if order.cancel_sent then
+            -- Already canceled manually before fill timeout: do not double-cancel.
+            if order.cancel_remaining_ms <= 0 then
+                finish_cancel_timeout(self, order)
+            else
+                arm_timer(self, order, "cancel_grace", order.cancel_remaining_ms)
+            end
+        else
+            order.cancel_attempts = order.cancel_attempts + 1
+            emit(self, { type = "send_cancel", key = order.key, order = order })
+        end
+    elseif phase == "cancel_retry" then
+        local rem = (order.cancel_remaining_ms or 0) - elapsed
+        order.cancel_remaining_ms = rem > 0 and rem or 0
+        if order.cancel_sent then
+            if order.cancel_remaining_ms <= 0 then
+                finish_cancel_timeout(self, order)
+            else
+                arm_timer(self, order, "cancel_grace", order.cancel_remaining_ms)
+            end
+        elseif order.cancel_remaining_ms <= 0 then
+            finish_cancel_timeout(self, order)
+        else
+            order.cancel_attempts = order.cancel_attempts + 1
+            emit(self, { type = "send_cancel", key = order.key, order = order })
+        end
+    elseif phase == "cancel_grace" then
+        finish_cancel_timeout(self, order)
+    end
+    return order
 end
 
 -- Append a deduplicated trade to an order. Returns true iff cumulative traded
@@ -243,9 +446,7 @@ local function apply_trade(self, order, field)
     end
     if not order.terminal and order.volume_original > 0
         and order.volume_traded_by_trades >= order.volume_original then
-        local became = transition(order, "filled")
-        if became then clear_terminal_indexes(self, order) end
-        return became
+        return transition(self, order, "filled")
     end
     return false
 end
@@ -279,6 +480,8 @@ function Book:on_rtn_order(field)
             trades = {},
             state = "submitted",
             terminal = false,
+            settled = false,
+            settle_result = nil,
             reason = nil,
             error_id = nil,
             status_msg = nil,
@@ -287,6 +490,16 @@ function Book:on_rtn_order(field)
             last_cancel_error = nil,
             is_local = false,
             raw = nil,
+            timeout_ms = nil,
+            cancel_timeout_ms = M.DEFAULT_CANCEL_TIMEOUT_MS,
+            cancel_retry_ms = M.DEFAULT_CANCEL_RETRY_MS,
+            max_cancel_retries = M.DEFAULT_MAX_CANCEL_RETRIES,
+            timer_phase = nil,
+            timer_ms = nil,
+            cancel_remaining_ms = nil,
+            cancel_sent = false,
+            cancel_attempts = 0,
+            on_settle = nil,
         }
         self.orders[key] = order
     end
@@ -340,19 +553,20 @@ function Book:on_rtn_order(field)
 
     if oss == OSS_InsertRejected then
         -- Exchange rejection (typically OST_Canceled + OSS_InsertRejected).
-        became = transition(order, "rejected", order.status_msg or "insert rejected")
+        became = transition(self, order, "rejected", order.status_msg or "insert rejected")
     elseif ost == OST_AllTraded then
-        became = transition(order, "filled")
+        became = transition(self, order, "filled")
     elseif ost == OST_Canceled
         or ost == OST_PartTradedNotQueueing
         or ost == OST_NoTradeNotQueueing then
-        became = transition(order, "canceled", order.status_msg)
+        became = transition(self, order, "canceled", order.status_msg)
     elseif oss == OSS_CancelRejected then
         -- Cancel rejection on an active order never changes its own state.
     elseif ost == OST_NoTradeQueueing
         or ost == OST_PartTradedQueueing
         or ost == OST_NotTouched
         or ost == OST_Touched then
+        -- Never regress "canceling" or "cancel_timeout" back to "working".
         if order.state == "pending" or order.state == "submitted" then
             order.state = "working"
         end
@@ -362,7 +576,6 @@ function Book:on_rtn_order(field)
         end
     end
 
-    if became then clear_terminal_indexes(self, order) end
     return order, became
 end
 
@@ -412,16 +625,15 @@ function Book:on_rsp_order_insert(field, rsp_info, req_id)
     local order = key and self.orders[key] or nil
     if not order then return nil, false end
 
-    local became = transition(order, "rejected", reason, err_id)
-    if became then clear_terminal_indexes(self, order) end
+    local became = transition(self, order, "rejected", reason, err_id)
     return order, became
 end
 
 -- Process OnErrRtnOrderInsert (private-stream broadcast to all sessions of the
 -- account; CThostFtdcInputOrderField has no FrontID/SessionID).
--- Only matches a local order still in "submitted" state on the same instrument
--- so another terminal's error with the same OrderRef cannot kill an active order.
--- Returns order, became_terminal.
+-- Only matches a local order still in "submitted"/"pending" state on the same
+-- instrument so another terminal's error with the same OrderRef cannot kill an
+-- active order. Returns order, became_terminal.
 function Book:on_err_rtn_order_insert(field, rsp_info)
     local err_id, reason = format_rsp_error(rsp_info)
     if not err_id or not field or not self.session then return nil, false end
@@ -437,8 +649,7 @@ function Book:on_err_rtn_order_insert(field, rsp_info)
         return nil, false
     end
 
-    local became = transition(order, "rejected", reason, err_id)
-    if became then clear_terminal_indexes(self, order) end
+    local became = transition(self, order, "rejected", reason, err_id)
     return order, became
 end
 

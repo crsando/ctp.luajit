@@ -346,4 +346,231 @@ do
     t.eq(next(b.trades_seen), nil, "trades_seen cleared")
 end
 
+-- 13. Unified FSM: two-stage timeout -> canceling (no regression to working) -> canceled
+do
+    local b = new_book()
+    local o = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000030",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 1000, cancel_timeout = 3000,
+    }
+    b:mark_submitted(o.key, 30)
+    local a1 = b:drain_actions()
+    t.eq(#a1, 1, "submit with timeout emits 1 action")
+    t.eq(a1[1].type, "set_timer", "arms fill timer")
+    t.eq(a1[1].ms, 1000, "fill timer 1000ms")
+    t.eq(o.timer_phase, "fill", "timer_phase is fill")
+
+    -- Fill timer expires -> canceling + send_cancel
+    b:on_timer(o.key)
+    local a2 = b:drain_actions()
+    t.eq(o.state, "canceling", "enters canceling state")
+    t.eq(#a2, 1, "emits send_cancel only")
+    t.eq(a2[1].type, "send_cancel", "action is send_cancel")
+    t.eq(a2[1].order, o, "send_cancel carries order")
+
+    -- Working update while canceling must NOT regress state back to working
+    b:on_rtn_order { FrontID = 1, SessionID = 100, OrderRef = "000000000030",
+        ExchangeID = "SHFE", OrderSysID = "930", OrderStatus = OST_NoTradeQueueing }
+    t.eq(o.state, "canceling", "canceling does not regress to working")
+
+    -- Cancel accepted -> arms grace timer
+    b:on_cancel_sent(o.key, 301)
+    local a3 = b:drain_actions()
+    t.eq(#a3, 1, "cancel_sent emits grace timer")
+    t.eq(a3[1].type, "set_timer", "arms cancel_grace timer")
+    t.eq(a3[1].ms, 3000, "grace timer 3000ms")
+    t.eq(o.cancel_sent, true, "cancel_sent flagged")
+    t.eq(b.pending_cancels[301], o.key, "cancel req indexed")
+
+    -- Canceled arrives before grace expires -> clear_timer + settle("canceled")
+    local _, became = b:on_rtn_order { FrontID = 1, SessionID = 100, OrderRef = "000000000030",
+        ExchangeID = "SHFE", OrderSysID = "930", OrderStatus = OST_Canceled }
+    local a4 = b:drain_actions()
+    t.eq(became, true, "canceled is terminal")
+    t.eq(o.state, "canceled", "state canceled")
+    t.eq(o.terminal, true, "terminal true")
+    t.eq(o.settled, true, "settled true")
+    t.eq(#a4, 2, "clear_timer + settle")
+    t.eq(a4[1].type, "clear_timer", "first clears timer")
+    t.eq(a4[2].type, "settle", "then settles")
+    t.eq(a4[2].result, "canceled", "settle result canceled")
+end
+
+-- 14. Unified FSM: grace expires -> cancel_timeout (settled=true, terminal=false), late fill updates without double settle
+do
+    local b = new_book()
+    local o = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000031",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 2000,
+    }
+    b:mark_submitted(o.key, 31)
+    b:drain_actions()
+
+    b:on_timer(o.key) -- fill -> send_cancel
+    b:drain_actions()
+    b:on_cancel_sent(o.key, 311) -- -> set_timer(2000)
+    b:drain_actions()
+
+    -- Grace timer expires
+    b:on_timer(o.key)
+    local a = b:drain_actions()
+    t.eq(o.state, "cancel_timeout", "state is cancel_timeout")
+    t.eq(o.terminal, false, "cancel_timeout is NOT terminal")
+    t.eq(o.settled, true, "cancel_timeout IS settled")
+    t.eq(o.settle_result, "timedout", "settle_result is timedout")
+    t.eq(#a, 1, "emits 1 settle action")
+    t.eq(a[1].type, "settle", "action is settle")
+    t.eq(a[1].result, "timedout", "result is timedout")
+
+    -- Late AllTraded arrives: updates order to terminal filled without emitting a second settle
+    local _, became = b:on_rtn_order { FrontID = 1, SessionID = 100, OrderRef = "000000000031",
+        ExchangeID = "SHFE", OrderSysID = "931", OrderStatus = OST_AllTraded, VolumeTraded = 1 }
+    local a_late = b:drain_actions()
+    t.eq(became, true, "late AllTraded still transitions to terminal")
+    t.eq(o.state, "filled", "late AllTraded updates state to filled")
+    t.eq(o.terminal, true, "now terminal")
+    t.eq(#a_late, 0, "no second settle emitted")
+end
+
+-- 15. Unified FSM: transient cancel send failures retry with bounded attempts, then wait remaining grace
+do
+    local b = new_book()
+    local o = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000032",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 1000, cancel_timeout = 3000, cancel_retry_ms = 500, max_cancel_retries = 3,
+    }
+    b:mark_submitted(o.key, 32)
+    b:drain_actions()
+
+    -- Attempt 1 fails (retryable) -> retry timer 500ms
+    b:on_timer(o.key)
+    t.eq(b:drain_actions()[1].type, "send_cancel", "attempt 1 send_cancel")
+    b:on_cancel_send_failed(o.key, "rate limit", true, -3)
+    local r1 = b:drain_actions()
+    t.eq(#r1, 1, "retry 1 armed")
+    t.eq(r1[1].type, "set_timer", "retry 1 timer")
+    t.eq(r1[1].ms, 500, "retry 1 delay 500ms")
+    t.eq(o.last_cancel_error.error_id, -3, "last_cancel_error stores -3")
+
+    -- Attempt 2 fails -> retry timer 500ms (remaining 2500)
+    b:on_timer(o.key)
+    t.eq(b:drain_actions()[1].type, "send_cancel", "attempt 2 send_cancel")
+    b:on_cancel_send_failed(o.key, "network failure", true, -1)
+    local r2 = b:drain_actions()
+    t.eq(r2[1].type, "set_timer", "retry 2 timer")
+    t.eq(r2[1].ms, 500, "retry 2 delay 500ms")
+
+    -- Attempt 3 fails (max_cancel_retries=3 reached) -> wait remaining grace 2000ms
+    b:on_timer(o.key)
+    t.eq(b:drain_actions()[1].type, "send_cancel", "attempt 3 send_cancel")
+    b:on_cancel_send_failed(o.key, "network failure", true, -1)
+    local r3 = b:drain_actions()
+    t.eq(r3[1].type, "set_timer", "grace timer after retries exhausted")
+    t.eq(r3[1].ms, 2000, "remaining grace is 2000ms")
+    t.eq(o.timer_phase, "cancel_grace", "phase is cancel_grace")
+
+    -- Grace expires -> timedout
+    b:on_timer(o.key)
+    local rf = b:drain_actions()
+    t.eq(rf[1].type, "settle", "settles after grace")
+    t.eq(rf[1].result, "timedout", "timedout")
+end
+
+-- 16. Unified FSM: non-retryable failure & cancel_timeout=0 settle immediately; manual cancel avoids duplicate
+do
+    local b = new_book()
+
+    -- Non-retryable cancel failure settles immediately
+    local o1 = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000033",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 3000,
+    }
+    b:mark_submitted(o1.key, 33)
+    b:drain_actions()
+    b:on_timer(o1.key)
+    b:drain_actions()
+    b:on_cancel_send_failed(o1.key, "invalid argument", false, -101)
+    local a1 = b:drain_actions()
+    t.eq(#a1, 1, "non-retryable settles immediately")
+    t.eq(a1[1].type, "settle", "settle action")
+    t.eq(a1[1].result, "timedout", "timedout result")
+
+    -- cancel_timeout = 0 settles immediately once cancel is sent
+    local o2 = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000034",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 0,
+    }
+    b:mark_submitted(o2.key, 34)
+    b:drain_actions()
+    b:on_timer(o2.key)
+    t.eq(b:drain_actions()[1].type, "send_cancel", "cancel_timeout=0 still sends cancel")
+    b:on_cancel_sent(o2.key, 341)
+    local a2 = b:drain_actions()
+    t.eq(#a2, 1, "cancel_timeout=0 settles right after send")
+    t.eq(a2[1].type, "settle", "settle")
+    t.eq(a2[1].result, "timedout", "timedout")
+
+    -- Manual cancel before fill timeout prevents duplicate send_cancel
+    local o3 = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000035",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 2500,
+    }
+    b:mark_submitted(o3.key, 35)
+    b:drain_actions()
+    b:on_cancel_sent(o3.key, 351)
+    t.eq(o3.state, "canceling", "manual cancel moves to canceling")
+    t.eq(#b:drain_actions(), 0, "manual cancel does not disturb fill timer")
+    b:on_timer(o3.key)
+    local a3 = b:drain_actions()
+    t.eq(#a3, 1, "fill timeout does not resend cancel")
+    t.eq(a3[1].type, "set_timer", "enters grace timer directly")
+    t.eq(a3[1].ms, 2500, "grace 2500ms")
+end
+
+-- 17. Unified FSM: on_stop and trading-day rollover settle unsettled orders without falsifying terminal
+do
+    local b = new_book()
+    local o = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000036",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 1000,
+    }
+    b:mark_submitted(o.key, 36)
+    b:drain_actions()
+
+    b:on_stop("stopped")
+    local a = b:drain_actions()
+    t.eq(#a, 2, "on_stop emits clear_timer + settle")
+    t.eq(a[1].type, "clear_timer", "clears timer")
+    t.eq(a[2].type, "settle", "settles order")
+    t.eq(a[2].result, "stopped", "result stopped")
+    t.eq(o.settled, true, "settled true")
+    t.eq(o.terminal, false, "terminal stays false on stop")
+
+    b:on_stop("stopped")
+    t.eq(#b:drain_actions(), 0, "second on_stop is idempotent")
+
+    -- Rollover settles lingering unsettled orders before wiping book
+    local o2 = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000037",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 1000,
+    }
+    b:mark_submitted(o2.key, 37)
+    b:drain_actions()
+    t.eq(b:on_login(1, 200, "20261105"), true, "rollover resets book")
+    local ar = b:drain_actions()
+    t.eq(#ar, 2, "rollover emits clear_timer + settle")
+    t.eq(ar[1].type, "clear_timer", "rollover clears timer")
+    t.eq(ar[2].type, "settle", "rollover settles lingering order")
+    t.eq(ar[2].result, "stopped", "rollover settle result")
+    t.eq(b:get(o2.key), nil, "old order wiped after settling")
+end
+
 t.done()

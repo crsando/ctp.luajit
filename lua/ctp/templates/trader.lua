@@ -74,6 +74,9 @@ local status = {
     session = nil,   -- 最近一次登录：FrontID / SessionID / TradingDay / UserID / MaxOrderRef
 }
 
+-- 合约的交易所和最小变动价位，当天不变，跨交易日登录时清空
+local instruments = {}
+
 --
 -- warp query request/response
 -- hard rule: one query at a time, a queue is used to ensure this
@@ -182,6 +185,19 @@ local query = {
             local q = self:first()
             if q and (q.req_id or q.retrying) and not q.done then
                 self:finish(q, err)
+            end
+        end,
+
+    -- 停止：中止队头及全部排队中的查询，避免挂起等待 10 秒超时
+    abort_all = function(self, err)
+            local q = self:first()
+            while q do
+                if q.done then
+                    self:dequeue()
+                else
+                    self:finish(q, err)
+                end
+                q = self:first()
             end
         end,
 
@@ -307,13 +323,17 @@ local function rsp_error(rsp)
 end
 
 local pending_start = nil -- { session, timer, done }
-local abort_order_waiters -- defined with the order book below
+local run_actions -- defined with the order book executor below
 
 local function stop_trader()
-    query:abort_inflight("stopped")
-    abort_order_waiters("stopped")
-    trader:stop()
     set_state("stopped")
+    if query.timer and not query.timer:is_closing() then
+        query.timer:stop()
+    end
+    trader:stop()
+    query:abort_all("stopped")
+    S._book:on_stop("stopped")
+    run_actions()
 end
 
 -- start 只结束一次：就绪、登录链路某一步失败、超时或 stop，以先到者为准
@@ -367,6 +387,8 @@ function R.OnRspUserLogin(rsp)
         MaxOrderRef = f.MaxOrderRef,
     }
     if S._book:on_login(f.FrontID, f.SessionID, f.TradingDay) then
+        instruments = {}
+        run_actions()
         service.log.info("trader | new trading day %s, order book reset", f.TradingDay)
     end
     service.log.debug("trader | logged in, FrontID %d SessionID %d TradingDay %s, confirming settlement",
@@ -397,14 +419,17 @@ function R.OnFrontDisconnected(rsp)
     local err = rsp_error(rsp) or "disconnected"
     status.last_error = err
     if pending_start then pending_start.last_error = err end
-    query:abort_inflight("disconnected")
     -- 启动中的断线不算失败：CTP 会重连，直到 start 超时
     if status.state == "ready" then
         service.log.warn("trader | %s, waiting for CTP to reconnect", err)
         set_state("disconnected")
+        if query.timer and not query.timer:is_closing() then
+            query.timer:stop()
+        end
     else
         service.log.debug("trader | %s", err)
     end
+    query:abort_inflight("disconnected")
 end
 
 -- opts.timeout: 等待就绪的毫秒数，默认 10000
@@ -570,54 +595,120 @@ function S.query_order(symbol)
 end
 
 --
--- Order Book & Coroutine Waiters
+-- Unified Order State Machine Executor
 --
--- 状态机与账本在 ctp.order_book（纯函数式表操作，可离线测试）；
--- 这里只负责挂起/唤醒协程、超时撤单定时器以及把回报喂给 book。
+-- 全部订单状态流转（含 canceling、两阶段超时、撤单重试、停止/跨日结算）都在
+-- ctp.order_book（纯 Lua，可离线测试）中决策；这里只是一个极薄的动作执行器，
+-- 负责把状态机吐出的动作落地到 libuv 定时器、trader:order_cancel 和 on_settle 回调。
 --
 local book = order_book.new()
-local waiters = {} -- order.key -> { session = co, timer = timer_or_nil }
+local order_timers = {} -- order.key -> uv timer handle
 S._book = book -- expose (tests)
 
-local function close_timer(w)
-    if w.timer then
-        w.timer:stop()
-        w.timer:close()
-        w.timer = nil
+local function clear_order_timer(key)
+    local tm = order_timers[key]
+    if tm then
+        order_timers[key] = nil
+        tm:stop()
+        tm:close()
     end
 end
 
-local function wake_waiter(key, state, entry)
-    local w = waiters[key]
-    if not w then return end
-    waiters[key] = nil
-    close_timer(w)
-    service.resume_session(w.session, state, entry)
+local function arm_order_timer(key, ms)
+    clear_order_timer(key)
+    local tm
+    tm = service.set_timeout(ms, function ()
+        if order_timers[key] == tm then
+            order_timers[key] = nil
+        end
+        book:on_timer(key)
+        run_actions()
+    end)
+    order_timers[key] = tm
 end
 
-abort_order_waiters = function (reason)
-    local snapshot = {}
-    for k, w in pairs(waiters) do
-        snapshot[k] = w
-    end
-    waiters = {}
-    for k, w in pairs(snapshot) do
-        close_timer(w)
-        service.resume_session(w.session, reason, book:get(k))
-    end
+local function is_retryable_cancel_rc(rc)
+    return rc == ctp.CTPC_E_NETWORK
+        or rc == ctp.CTPC_E_PENDING
+        or rc == ctp.CTPC_E_RATE
 end
 
-local function handle_order_update(o, became_terminal)
-    if o and became_terminal then
-        service.log.debug("trader | order %s -> %s (%s)", o.key, o.state, tostring(o.reason or ""))
-        wake_waiter(o.key, o.state, o)
+local function send_cancel_request(o)
+    if status.state ~= "ready" or not trader:is_ready() then
+        local retryable = (status.state == "disconnected" or status.state == "starting")
+        local err = "trader not ready (" .. tostring(status.state) .. ")"
+        service.log.warn("trader | order cancel %s deferred: %s", o.key, err)
+        book:on_cancel_send_failed(o.key, err, retryable)
+        return nil, err
+    end
+    service.log.debug("trader | order cancel %s | %s | %s+%s",
+        o.key, tostring(o.symbol), tostring(o.exchange_id or ""), tostring(o.order_sys_id or ""))
+    local ok, rc, err = pcall(trader.order_cancel, trader, o)
+    if not ok then
+        local msg = tostring(rc)
+        service.log.warn("trader | order cancel %s error: %s", o.key, msg)
+        book:on_cancel_send_failed(o.key, msg, false)
+        return nil, msg
+    end
+    if rc == nil then
+        local msg = tostring(err or "cancel failed")
+        service.log.warn("trader | order cancel %s failed: %s", o.key, msg)
+        book:on_cancel_send_failed(o.key, msg, false)
+        return nil, msg
+    end
+    if type(rc) == "number" and rc < 0 then
+        local msg = tostring(err or ctp.strerror(rc))
+        service.log.warn("trader | order cancel %s failed: %s", o.key, msg)
+        book:on_cancel_send_failed(o.key, msg, is_retryable_cancel_rc(rc), rc)
+        return nil, msg
+    end
+    if type(rc) == "number" and rc > 0 then
+        book:on_cancel_sent(o.key, rc)
+    end
+    return rc
+end
+
+run_actions = function ()
+    while true do
+        local actions = book:drain_actions()
+        if #actions == 0 then break end
+        for i = 1, #actions do
+            local act = actions[i]
+            if act.type == "set_timer" then
+                arm_order_timer(act.key, act.ms)
+            elseif act.type == "clear_timer" then
+                clear_order_timer(act.key)
+            elseif act.type == "send_cancel" then
+                send_cancel_request(act.order)
+            elseif act.type == "settle" then
+                local o = act.order
+                service.log.debug("trader | order %s settled -> %s (state=%s, %s)",
+                    o.key, tostring(act.result), tostring(o.state), tostring(o.reason or ""))
+                local cb = o.on_settle
+                if cb then
+                    o.on_settle = nil
+                    cb(act.result, o)
+                end
+            end
+        end
     end
 end
 
 local order = {
-    -- 发出一笔报单并登记到当日订单簿，不等待；发不出去时返回 nil, err
-    insert = function (self, symbol, price, volume, flag)
-        local id, err = trader:order_insert(symbol, price, volume, flag)
+    -- 发出一笔报单并登记到统一订单状态机，不等待；发不出去或未就绪时返回 nil, err。
+    -- opts 可选：timeout, cancel_timeout, cancel_retry_ms, max_cancel_retries, on_settle
+    insert = function (self, symbol, price, volume, flag, opts)
+        if status.state ~= "ready" or not trader:is_ready() then
+            local err = "trader not ready (" .. tostring(status.state) .. ")"
+            service.log.warn("trader | order insert %s refused: %s", tostring(symbol), err)
+            return nil, err
+        end
+        local ok, id, err = pcall(trader.order_insert, trader, symbol, price, volume, flag)
+        if not ok then
+            local msg = tostring(id)
+            service.log.warn("trader | order insert %s error: %s", tostring(symbol), msg)
+            return nil, msg
+        end
         if not id then
             service.log.warn("trader | order insert %s failed: %s", tostring(symbol), tostring(err))
             return nil, err
@@ -637,13 +728,19 @@ local order = {
             offset = flag,
             price = price,
             volume = math.abs(volume),
+            timeout = opts and opts.timeout,
+            cancel_timeout = opts and opts.cancel_timeout,
+            cancel_retry_ms = opts and opts.cancel_retry_ms,
+            max_cancel_retries = opts and opts.max_cancel_retries,
+            on_settle = opts and opts.on_settle,
         }
         book:mark_submitted(o.key, id.RequestID)
+        run_actions()
         service.log.debug("trader | order inserted %s | req_id=%s", o.key, tostring(id.RequestID))
         return o
     end,
 
-    -- 发起撤单（支持传入 order 表或 key）；不改订单状态，最终状态以 OnRtnOrder 为准。
+    -- 发起撤单（支持传入 order 表或 key）；发送成功后进入 canceling，最终终态以 OnRtnOrder 为准。
     -- 返回 req_id（>0）或 nil, err。
     cancel = function (self, target)
         local o = type(target) == "string" and book:get(target) or target
@@ -653,39 +750,43 @@ local order = {
         if o.terminal then
             return nil, "order already " .. tostring(o.state)
         end
-        service.log.debug("trader | order cancel %s | %s | %s+%s",
-            o.key, tostring(o.symbol), tostring(o.exchange_id or ""), tostring(o.order_sys_id or ""))
-        local rc, err = trader:order_cancel(o)
-        if type(rc) == "number" and rc < 0 then
-            service.log.warn("trader | order cancel %s failed: %s", o.key, tostring(err))
-            return nil, err
-        end
-        if type(rc) == "number" and rc > 0 then
-            book:register_cancel(rc, o.key)
-        end
-        return rc
+        local rc, err = send_cancel_request(o)
+        run_actions()
+        return rc, err
     end,
 
-    -- 下单并等待进入终态：
+    -- 下单并等待状态机 settle：
     --   trade(symbol, price, volume, flag)
-    --   trade({ symbol = ..., price = ..., volume = ..., flag = ..., timeout = ms })
-    -- 返回终态字符串（"filled" | "canceled" | "rejected" | "failed" | "stopped"）和 order 记录。
+    --   trade({ symbol = ..., price = ..., volume = ..., flag = ..., timeout = ms, cancel_timeout = ms })
+    -- 返回结果字符串（"filled" | "canceled" | "rejected" | "failed" | "timedout" | "stopped"）和 order 记录。
     trade = function (self, ...)
         local symbol, price, volume, flag
         local n_args = select("#", ...)
         local args = { ... }
+        local timeout, cancel_timeout, cancel_retry_ms, max_cancel_retries
 
         if n_args == 1 and type(args[1]) == "table" then
             args = args[1]
             symbol, price, volume, flag = args.symbol, args.price, args.volume, args.flag
+            if args.timeout ~= nil then
+                timeout = tonumber(args.timeout)
+                if not timeout or timeout <= 0 then
+                    return "failed", { state = "failed", terminal = true, symbol = symbol, reason = "timeout must be a positive number" }
+                end
+            end
+            if args.cancel_timeout ~= nil then
+                cancel_timeout = tonumber(args.cancel_timeout)
+                if not cancel_timeout or cancel_timeout < 0 then
+                    return "failed", { state = "failed", terminal = true, symbol = symbol, reason = "cancel_timeout must be a non-negative number" }
+                end
+            end
+            cancel_retry_ms = tonumber(args.cancel_retry_ms)
+            max_cancel_retries = tonumber(args.max_cancel_retries)
         elseif n_args == 4 then
             symbol, price, volume, flag = ...
         else
             return "failed", { state = "failed", terminal = true, reason = "invalid args" }
         end
-
-        -- 只有 table 形式能带 timeout（毫秒）
-        local timeout = tonumber(args.timeout)
 
         if not symbol then
             return "failed", { state = "failed", terminal = true, reason = "no symbol" }
@@ -696,7 +797,16 @@ local order = {
         price = price or 0.0
         flag = flag or ctp.THOST_FTDC_OF_Open
 
-        local o, err = self:insert(symbol, price, volume, flag)
+        local co = service.get_session()
+        local o, err = self:insert(symbol, price, volume, flag, {
+            timeout = timeout,
+            cancel_timeout = cancel_timeout,
+            cancel_retry_ms = cancel_retry_ms,
+            max_cancel_retries = max_cancel_retries,
+            on_settle = function (result, entry)
+                service.resume_session(co, result, entry)
+            end,
+        })
         if not o then
             return "failed", {
                 state = "failed",
@@ -710,45 +820,33 @@ local order = {
             }
         end
 
-        local w = { session = service.get_session(), timer = nil }
-        waiters[o.key] = w
-
-        if timeout then
-            w.timer = service.set_timeout(timeout, function ()
-                w.timer = nil
-                if not o.terminal then
-                    self:cancel(o)
-                end
-            end)
-        end
-
         return service.yield_session()
     end,
 }
 S._order = order -- expose (tests)
 
 function R.OnRtnOrder(rsp)
-    local o, became = book:on_rtn_order(rsp.field)
-    handle_order_update(o, became)
+    book:on_rtn_order(rsp.field)
+    run_actions()
 end
 
 function R.OnRtnTrade(rsp)
-    local o, became, dup = book:on_rtn_trade(rsp.field)
+    local _, _, dup = book:on_rtn_trade(rsp.field)
     if dup then
         service.log.debug("trader | duplicate trade ignored")
         return
     end
-    handle_order_update(o, became)
+    run_actions()
 end
 
 function R.OnRspOrderInsert(rsp)
-    local o, became = book:on_rsp_order_insert(rsp.field, rsp.rsp_info, rsp.req_id)
-    handle_order_update(o, became)
+    book:on_rsp_order_insert(rsp.field, rsp.rsp_info, rsp.req_id)
+    run_actions()
 end
 
 function R.OnErrRtnOrderInsert(rsp)
-    local o, became = book:on_err_rtn_order_insert(rsp.field, rsp.rsp_info)
-    handle_order_update(o, became)
+    book:on_err_rtn_order_insert(rsp.field, rsp.rsp_info)
+    run_actions()
 end
 
 local function handle_action_error(fn, rsp)
@@ -756,6 +854,7 @@ local function handle_action_error(fn, rsp)
     if err_id or reason then
         service.log.warn("trader | %s for %s: %s", fn, o and o.key or "?", tostring(reason))
     end
+    run_actions()
 end
 
 function R.OnRspOrderAction(rsp)
@@ -795,6 +894,10 @@ function S.quit()
         S.stop()
         trader = nil
     end
+    if query.timer and not query.timer:is_closing() then
+        query.timer:stop()
+        query.timer:close()
+    end
     service.quit()
 end
 
@@ -823,8 +926,7 @@ end
 --
 -- 定价和开平的规则在 ctp.order_rules（纯函数，可离线测试）；这里只负责查询和按腿下单。
 
--- 合约的交易所和最小变动价位，当天不变，查一次就缓存
-local instruments = {}
+-- 合约的交易所和最小变动价位，当天不变，查一次就缓存（跨交易日时在 OnRspUserLogin 清空）
 local function instrument(symbol)
     local i = instruments[symbol]
     if i then return i end
@@ -869,9 +971,11 @@ local function execute(p, opts)
             symbol = p.symbol, price = p.price, flag = leg.offset,
             volume = p.side == "buy" and leg.volume or -leg.volume,
             timeout = opts.timeout or DEFAULT_TIMEOUT_MS,
+            cancel_timeout = opts.cancel_timeout,
         }
         if leg.msg ~= "filled" then
-            local detail = leg.entry and leg.entry.reason
+            local detail = leg.entry and (leg.entry.reason
+                or (leg.entry.last_cancel_error and leg.entry.last_cancel_error.reason))
             local why = detail and (tostring(leg.msg) .. ": " .. detail) or tostring(leg.msg)
             p.ok, p.error = false, string.format("leg %d (%s %d): %s", i,
                 rules.OFFSET_NAME[leg.offset], leg.volume, why)

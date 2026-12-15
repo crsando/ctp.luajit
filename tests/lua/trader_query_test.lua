@@ -214,4 +214,20 @@ do
     t.eq(after_reconnect().Balance, 7, "next query completes after reconnect")
 end
 
+-- S.stop() aborts BOTH the in-flight query and queued queries immediately without waiting 10s
+do
+    local next_id = 400
+    trader.req = function () next_id = next_id + 1; return next_id end
+    trader.stop = function (self) return self end
+
+    local q1 = spawn(S.query_account)
+    wait_until(function () return next_id == 401 end, "q1 sent before stop")
+    local q2 = spawn(S.query_position)
+
+    S.stop()
+    t.eq(select(2, q1()), "stopped", "stop aborts in-flight query")
+    t.eq(select(2, q2()), "stopped", "stop aborts queued query immediately")
+    t.eq(next_id, 401, "queued query never sent after stop")
+end
+
 t.done()
