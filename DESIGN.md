@@ -208,7 +208,7 @@ lib/<CTP_VER>/                         CTP SDK
 - [ ] **`S.place` / `S.nuke` 并发互斥（按需）**：多协程并发调 `place`/`nuke` 会看到同一份旧持仓，当前暂未加串行锁。
 - [ ] **模板扩展点与可测试性**：`ctp.templates.trader` 仍在 require 时产生副作用且缺少正式事件钩子（如 `on_rtn_trade` / `on_login`、自定义报单字段入口），导致 `examples/follow/{source,follower}.lua` 需 monkey-patch `S._book`。
 - [ ] **热路径优化（低优先级）**：每个 tick 都 `totable` 全部字段，若后续高频场景成为瓶颈可按需惰性读取。
-- [ ] **示例与仓库杂项**：`examples/pos.lua` 补上 `service.call("trader", "start")` 返回值检查；清理或忽略根目录未跟踪的临时数据文件 `ctp_tick_20261104_am.csv`。
+- ✅ **示例与仓库杂项**：`examples/pos.lua` 已补上 `service.call("trader", "start")` / `query_position` 返回值检查；`.gitignore` 已忽略临时导出的 `ctp_tick_*.csv`。
 
 ### 应用层
 

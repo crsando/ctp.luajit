@@ -7,3 +7,5 @@ build/
 accounts.lua
 !lua/ctp/accounts.lua
 .alma-snapshots
+# ad-hoc tick export samples
+ctp_tick_*.csv

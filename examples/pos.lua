@@ -24,10 +24,19 @@ function root.run(server)
         config = { server = server } 
     }
 
-    service.call("trader", "start") -- blocking, until trader starts
-    
-    local position = service.call("trader", "query_position")
-    print(inspect(position))
+    local ok, err = service.call("trader", "start") -- blocking, until trader starts
+    if not ok then
+        service.log.error("trader start failed: " .. tostring(err))
+        service.call("trader", "quit")
+        return
+    end
+
+    local position, qerr = service.call("trader", "query_position")
+    if not position then
+        service.log.error("query_position failed: " .. tostring(qerr))
+    else
+        print(inspect(position))
+    end
 
     service.call("trader", "quit")
 end 
