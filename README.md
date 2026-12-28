@@ -8,7 +8,7 @@ C++ API 桥接成 C 接口，Lua 模块 `ctp`（`require "ctp"`）通过 LuaJIT 
 lua/ctp/           init.lua（FFI 绑定）、accounts.lua、templates/{collector,trader}.lua
 src/               libctpc.so：Spi 回调 → 队列 → uv_async 唤醒 Lua
 tools/gen.lua      从 CTP 头文件生成请求包装函数和 Lua 用的 cdefs.lua
-lib/<CTP_VER>/     CTP SDK（目前自带 Linux ctp-6.7.10 与 macOS ctp-6.7.13-macos）
+lib/<CTP_VER>/     CTP SDK（按 ctp-<版本>-<平台> 存放：ctp-6.7.13-linux、ctp-6.7.13-macos、ctp-6.7.10-linux）
 tests/             C 测试、Lua 离线测试
 examples/          基于 service.lua 的示例
 ```
@@ -53,7 +53,7 @@ service.call("collector", "status")  -- state / reconnects / last_error / ticks_
 - `front_addr` 必须带协议，如 `tcp://host:port`；少了 `tcp://` 时 CTP SDK 会直接崩溃，
   所以 `new_collector` / `new_trader` 会先报错。
 - openctp 的 TTS 环境（如 `trading.openctp.cn`）需要 openctp 自己的 SDK 库，用官方
-  `ctp-6.7.10` 连接会被反复断开。
+  CTP SDK（如 `ctp-6.7.13-linux`）连接会被反复断开。
 
 ## 交易
 
@@ -149,6 +149,7 @@ make test CTP_VER=<新版本目录>
 | SDK | 槽数 | 说明 |
 | --- | --- | --- |
 | ctp 6.3.15、6.6.7、6.6.9、6.7.7、6.7.9-p1、6.7.10 | 7 | |
+| ctp 6.7.13 | 6（md）/ 7（trader） | 行情库不导入 `popen` |
 | ctp 6.7.8、6.7.11 | 6 | 不导入 `write`；依赖 `libssl.so.1.1` |
 | openctp 6.7.7、6.7.10 | 1 | 只导入 `write`，不采集终端信息 |
 
@@ -161,11 +162,14 @@ make test CTP_VER=<新版本目录>
 
 依赖：Linux 上 gcc/g++，macOS 上 Apple clang（`cc`/`c++`，随 Xcode 命令行工具）；
 libuv、LuaJIT 2.1（同时用于构建期代码生成），以及 `lib/` 下的 CTP SDK。
-其他版本的 SDK 放到 `lib/<版本目录>/` 即可用 `CTP_VER` 选择。
+不同平台和版本的 SDK 统一按 `lib/ctp-<版本>-<平台>/` 存放，用 `CTP_VER` 选择：
+
+- **Linux（`lib/ctp-<版本>-linux/`）**：放入 `ThostFtdc*.h` 以及动态库 `libthostmduserapi_se.so`、`libthosttraderapi_se.so`。注意官方压缩包解压出的文件通常不带 `lib` 前缀（`thost*.so`），入库时需统一改名为 `libthost*.so`，`Makefile` 在构建前会严格校验。
+- **macOS（`lib/ctp-<版本>-macos/`）**：放入 `ThostFtdc*.h` 以及 `thostmduserapi_se.framework`、`thosttraderapi_se.framework`（需 6.7.13+）。
 
 ```bash
-make                              # 默认 SDK：Linux ctp-6.7.10，macOS ctp-6.7.13-macos
-make CTP_VER=ctp-6.7.11           # 使用 lib/ 下的其他 SDK
+make                              # 默认 SDK：Linux ctp-6.7.13-linux，macOS ctp-6.7.13-macos
+make CTP_VER=ctp-6.7.10-linux     # 使用 lib/ 下的其他 SDK
 make test                         # C 测试、生成器测试、Lua 离线测试
 sudo make install                 # macOS 装到 /usr/local；Linux 装到 PATH 里 luajit 所在前缀
 make uninstall PREFIX=...         # 按同一前缀卸载
@@ -228,7 +232,7 @@ $(PREFIX)/include/ctp.luajit/      ctpc.h、ctpc_req.h 和 CTP 类型头文件�
 不安装、直接用构建目录：
 
 ```bash
-export CTPC_LIBDIR=$PWD/build/ctp-6.7.10
+export CTPC_LIBDIR=$PWD/build/ctp-6.7.13-linux   # macOS 为 build/ctp-6.7.13-macos
 export LUA_PATH="$PWD/lua/?.lua;$PWD/lua/?/init.lua;;"
 ```
 

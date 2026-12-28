@@ -2,8 +2,8 @@
 #
 # Common usage:
 #   make                              build with the default CTP version
-#   make CTP_VER=ctp-6.7.11           build against another SDK under lib/
-#                                     (default: ctp-6.7.10 on Linux,
+#   make CTP_VER=ctp-6.7.10-linux     build against another SDK under lib/
+#                                     (default: ctp-6.7.13-linux on Linux,
 #                                      ctp-6.7.13-macos on macOS)
 #   make DEBUG=1                      -O0, no fortify (for gdb)
 #   make WERROR=1                     treat warnings as errors (CI)
@@ -37,11 +37,12 @@ DEFAULT_PREFIX := $(LUAJIT_PREFIX)
 endif
 PREFIX    ?= $(DEFAULT_PREFIX)
 DESTDIR   ?=
-# Each platform needs its own SDK build (.so vs .framework).
+# Each platform needs its own SDK build (.so vs .framework), named
+# lib/ctp-<ver>-<platform>/ (e.g. ctp-6.7.13-linux, ctp-6.7.13-macos).
 ifeq ($(UNAME_S),Darwin)
 CTP_VER   ?= ctp-6.7.13-macos
 else
-CTP_VER   ?= ctp-6.7.10
+CTP_VER   ?= ctp-6.7.13-linux
 endif
 BUILD_DIR ?= build/$(CTP_VER)
 # Defined here, not under Layout: the platform block below expands them with :=.
@@ -184,10 +185,18 @@ ifeq ($(wildcard $(CTP_DIR)/thosttraderapi_se.framework),)
 $(error $(CTP_DIR) has no thosttraderapi_se.framework; a Linux .so SDK cannot \
 be used on macOS. See docs/macos-sdk.md)
 endif
+ifeq ($(wildcard $(CTP_DIR)/thostmduserapi_se.framework),)
+$(error $(CTP_DIR) has no thostmduserapi_se.framework. See docs/macos-sdk.md)
+endif
 else
 ifeq ($(wildcard $(CTP_DIR)/libthosttraderapi_se.so),)
 $(error $(CTP_DIR) has no libthosttraderapi_se.so; a macOS .framework SDK \
-cannot be used on Linux. See docs/platform-portability.md)
+cannot be used on Linux, and official Linux thost*.so must be renamed to \
+libthost*.so. See README.md)
+endif
+ifeq ($(wildcard $(CTP_DIR)/libthostmduserapi_se.so),)
+$(error $(CTP_DIR) has no libthostmduserapi_se.so; official Linux thost*.so \
+must be renamed to libthost*.so. See README.md)
 endif
 endif
 

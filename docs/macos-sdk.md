@@ -111,8 +111,9 @@ xattr -dr com.apple.quarantine $S/          # 见 §3
 
 ```
 lib/
-  ctp-6.7.10/                  ← 现有 Linux SDK（.so）
-  ctp-6.7.13-macos/            ← 新增
+  ctp-6.7.10-linux/            ← 旧版 Linux SDK（.so）
+  ctp-6.7.13-linux/            ← Linux SDK（.so）
+  ctp-6.7.13-macos/            ← macOS SDK（.framework）
     README.txt
     ThostFtdcMdApi.h
     ThostFtdcTraderApi.h

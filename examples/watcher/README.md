@@ -175,7 +175,7 @@ luajit entry.lua my-profile   # 使用其他账户组
 ```bash
 export LUA_PATH="$HOME/src/ctp.luajit/lua/?.lua;$HOME/src/ctp.luajit/lua/?/init.lua;$HOME/src/questdb.luajit/lua/?.lua;$HOME/src/questdb.luajit/lua/?/init.lua;;"
 # Linux
-export CTPC_LIBDIR=$HOME/src/ctp.luajit/build/ctp-6.7.10
+export CTPC_LIBDIR=$HOME/src/ctp.luajit/build/ctp-6.7.13-linux
 # macOS
 export CTPC_LIBDIR=$HOME/src/ctp.luajit/build/ctp-6.7.13-macos
 luajit entry.lua

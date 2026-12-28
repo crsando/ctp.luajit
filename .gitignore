@@ -3,6 +3,7 @@ build/
 *.d
 *.con
 *.log
+.DS_Store
 # account credentials never belong in the repository
 accounts.lua
 !lua/ctp/accounts.lua

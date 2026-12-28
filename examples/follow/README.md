@@ -26,7 +26,7 @@ entry.lua                          根 service（service.root）：参数校验�
 
 ```bash
 # 未 make install 时，先指定 libctpc 与 Lua 模块路径（macOS 为 build/ctp-6.7.13-macos）
-export CTPC_LIBDIR=$PWD/build/ctp-6.7.10
+export CTPC_LIBDIR=$PWD/build/ctp-6.7.13-linux
 export LUA_PATH="$PWD/lua/?.lua;$PWD/lua/?/init.lua;;"
 
 # 基本用法：监听 profile_a，跟单到 profile_b

@@ -17,8 +17,8 @@ tradelog.lua --JSONL--> import.py --> ~/.ctp.luajit/tradelog.sqlite
 ## 用法
 
 ```bash
-# 未 make install 时，先让 luajit 找得到 ctp 模块
-export CTPC_LIBDIR=$PWD/build/ctp-6.7.10
+# 未 make install 时，先让 luajit 找得到 ctp 模块（macOS 为 build/ctp-6.7.13-macos）
+export CTPC_LIBDIR=$PWD/build/ctp-6.7.13-linux
 export LUA_PATH="$PWD/lua/?.lua;$PWD/lua/?/init.lua;;"
 
 examples/tradelog/run.sh <profile>                 # 写入 ~/.ctp.luajit/tradelog.sqlite
