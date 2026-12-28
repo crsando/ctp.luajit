@@ -27,18 +27,12 @@ lib/<CTP_VER>/                         CTP SDK
 
 ## 2. 关键设计决定
 
-### Trader 查询间隔与 ErrorID 90 重试
+### Trader 查询间隔与双层流控重试
 
-队头独占发送机会，两次发送至少间隔 50ms。查询专属回调和 `OnRspError` 都按队头的
-`req_id` 匹配。收到 ErrorID 90（查询未就绪）后，保留协程和查询参数，丢弃本次的部分行和请求号。
-从收到错误起，用单调时钟再等至少 50ms，然后重发。新尝试取得自己的请求号，旧请求的迟到回包会被忽略。
-连续收到 90 时沿用入队时设置的 10 秒总超时。重试期间断线会结束这笔查询。同步发送返回
-`-2`、`-3` 或其他负数时，调用方直接收到发送错误。
+队头独占发送机会，两次发送至少间隔 50ms。官方 CTP SDK 的查询流（`TSS_QUERY`）在客户端侧限制同一时刻最多 1 笔在途未完结查询（超限同步返回 `-2`）并按 `time(NULL)` 自然整秒限制每秒查询次数（初值 `1`，登录时由前置 `CFTDQueryFreqField` 动态覆盖，超限同步返回 `-3`），柜台侧另可能异步返回 ErrorID 90（查询未就绪）。
 
-2026-12-12 在 macOS 上运行 `make test` 通过。查询队列测试从两种回调连续注入 90，
-验证重发时间、部分结果清理、迟到回包、排队顺序，以及重试期间的超时与断线。
-同日使用 `simnow-7x24` 做只读验证时，交易前置 TCP 连接被拒绝，启动等待 10 秒后超时。
-实际发送查询 0 笔，柜台是否在此发送间隔返回 90 及其真实重试延迟仍待验证。
+- 同步返回 `-3`（`CTPC_E_RATE`）时，按 `uv.gettimeofday()` 定时到下一自然整秒（`+10ms` 裕度）重试；同步返回 `-2`（`CTPC_E_PENDING`）或异步收到 ErrorID 90 时，丢弃本次的部分行和请求号，用单调时钟等至少 50ms 后重发；其他负错误码（如 `-1` 网络失败、`-100` 未启动）调用方直接收到发送错误。
+- 单笔查询的 10 秒执行超时（`service.set_timeout` 单调定时器，完成即关闭）在请求升至队头进入就绪发送周期时才起算，排队/断线等待期另受 60 秒排队兜底超时保护；新尝试取得自己的请求号，旧请求的迟到回包会被忽略；已在途或重试中的队头查询遇到断线立即以 `"disconnected"` 结束，尚未开始尝试的排队查询保留至重连后发送。
 
 ### 2.1 请求：生成的底层 + Lua 上层 ✅
 
@@ -120,12 +114,14 @@ lib/<CTP_VER>/                         CTP SDK
   生成器遇到会明确失败。下载、签名与验证见 [docs/macos-sdk.md](docs/macos-sdk.md)，
   完整清单见 [docs/platform-portability.md](docs/platform-portability.md)。
 
-### 2.8 Flow 目录按实例隔离与自动回收（`THOST_TERT_RESTART`） ✅
+### 2.8 Flow 目录按实例隔离与自动回收（`THOST_TERT_RESUME` + 不订公有流） ✅
 
-- 交易侧固定使用 `THOST_TERT_RESTART`（每次启动重放当日流，不依赖本地 `.con` 断点续传），
+- 交易侧不订阅公有流（避免全市场合约 `OnRtnInstrumentStatus` 广播噪音），私有流固定使用 `THOST_TERT_RESUME`；
   行情与交易实例的 flow 目录由 [`src/flow.c`](src/flow.c) 统一管理，每次 `start()` 分配独立目录：
   `<base>/<ctp_md|ctp_trader>/<broker>/<user>/<pid>-<seq>/`（`CTPC_FLOW_DIR` 覆盖 `<base>`，
   默认 Linux `/dev/shm`、macOS `$TMPDIR`）。
+  这样新实例 `start()` 时 `Private.con` 从 `Seq = 0` 起步（重建当日账本且无跨进程残留脏 `.con` 风险），
+  同进程盘中断线重连时则沿用该目录 `Private.con` 从 `Seq = N` 精确断点续传增量回报，避免重连全量重放风暴。
 - 零竞态创建与存活锁：先创建 `.tmp-<pid>-<seq>`，在其中以 `O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW`
   建 `.lock` 并获取非阻塞独占 `flock(LOCK_EX | LOCK_NB)`，持锁后再 `rename` 为 `<pid>-<seq>`。
   `flock` 绑定在 open file description 上，Linux 与 macOS 行为一致，同时支持跨进程与同进程多实例互斥，
@@ -193,7 +189,8 @@ lib/<CTP_VER>/                         CTP SDK
 - ✅ `ctp_stdio.c` 平台分支修复：非 x86-64 glibc 且非 macOS 平台改为 `#elif defined(CTP_STDIO_SUPPORTED)` + `keep` 降级，避免引用未定义的 `ctp_libraries` 导致编译失败。
 - ✅ macOS `make install` 改为复制 `build/` 下已完成 ad-hoc 签名的 framework（`$(BUILD_CTP_LIBS)`），避免安装原始未签名副本。
 - ✅ 补齐 `ctp_md_free` / `ctp_trader_free` 与 Lua `ffi.gc`：`ctpc.cpp` 导出释放函数（先幂等 `stop` 再 `msgq_delete` + `free`，空指针安全），`lua/ctp/init.lua` 在 `new_collector` / `new_trader` 中绑定 `ffi.gc` 终结器，新增 `lifecycle_test`（ASan/UBSan）与 Lua GC 测试。
-- [ ] **C 层跨线程同步与 `Release()` 顺序**：`ctp_trader_t.password`（Lua 改密写与 SPI 重连读）、`state` / `front_id` / `session_id` 的原子/加锁同步（以及 `Trader:session_info()` 改读 Lua `self.session`），核查 `Release()` 前调用 `RegisterSpi(NULL)` 的 SDK 兼容性。
+- ✅ **C 层跨线程同步与 `Release()` 顺序**：`ctp_trader_t.password` 经 `_lock`（`uv_mutex_t`）由 `ctp_trader_set_password` / `ctp_trader_get_password` 同步读写，`state` / `front_id` / `session_id` 使用原子 acquire/release（`ctp_md_state` / `ctp_trader_state`），`Trader:session_info()` 改为直接读 Lua `self.session`；`ctp_md_stop` / `ctp_trader_stop` 均在 `Release()` 前调用 `RegisterSpi(NULL)`。
+- ✅ **纯 Lua 常量拆分与报单/定价保护**：拆出零 FFI/SDK 依赖的 `lua/ctp/constants.lua` 供 `ctp.order_rules` 离线复用；`Trader:order_insert` 增加第 5 参数 `opts`（支持限价 `IOC/FAK/FOK`、`ExchangeID`、`HedgeFlag`、`MinVolume`）；`order_rules.aggressive_price` 默认在封板空盘口返回 `nil, "no_opponent_quote"`（显式 `allow_last_fallback = true` 才回退 `LastPrice` 并在第 3 返回值标记）；`CustomTradeSpi` 与 `templates/trader.lua` 补齐 `OnRspQryInstrumentCommissionRate` / `S.query_instrument_commission_rate`。
 - [ ] **`hook_write` fd 复用问题**：进程关闭 fd 1/2 后，socket 复用该编号时 SDK 的写会被吞进日志。
 - [ ] **回报侧代码生成**：将 `CUSTOM_ON` 列表也改为由 `tools/gen.lua` 生成，覆盖全部 `OnRsp*` / `OnRtn*`。
 
@@ -205,8 +202,11 @@ lib/<CTP_VER>/                         CTP SDK
 - ✅ `trader` 模板 `stop_trader()` / `OnFrontDisconnected` 清理顺序与 `query.timer`：`stop_trader()` 改为先 `set_state("stopped")`、停 `query.timer`、`trader:stop()`，再一次性中止队头及全部排队查询（`query:abort_all`）并由 `book:on_stop()` 结算订单；`OnFrontDisconnected` 先切状态并停 `query.timer` 再 `abort_inflight`；`S.quit()` 关闭 `query.timer`。
 - ✅ 统一订单状态机与两阶段超时兜底（见 2.9）：移除独立 `waiters` 表，`order:insert` 补上就绪状态校验与 `pcall` 防护，`order:trade` 校验 `timeout > 0` / `cancel_timeout >= 0`，两阶段超时 + 瞬态撤单失败有限重试保证协程不永久挂起。
 - ✅ `trader` 模板 `instruments` 缓存跨交易日重置：`OnRspUserLogin` 切交易日时清空 `instruments` 并通过 `book:on_login` 结算残留订单。
+- ✅ **模板实盘底座增强（保留 `service.lua` 既定拓扑）**：
+  - `ctp.templates.trader` 新增非阻塞 `S.submit(symbol, price, volume, flag, opts)`（零查询并发发单）、正式流式钩子 `S.on_order` / `S.on_trade` / `S.on_state`，以及与连接状态正交的重连报单门禁 `trading_locked`（`config.lock_on_connect = true` 或 `S.start{ lock_on_connect = true }`，`S.lock_trading(reason)` / `S.unlock_trading(session_id)` 仅拦截发新单，查询与撤单永不阻塞）；
+  - `ctp.order_book` 新增补录接口 `book:hydrate_from_query(orders, trades)`（由 `S.query_order` / `S.query_trade` 自动喂入），`make_trade_key` 可选纳入 `trading_day`；
+  - `ctp.templates.collector` 新增按合约原地复用的完整 L1 缓存（`S.get_quote(symbol)` / `S.get_books()`，保留 `S.get_quotes()` 向后兼容）及 `S.on_health_alert` / `S.check_health`（丢包增量与断流告警）。
 - [ ] **`S.place` / `S.nuke` 并发互斥（按需）**：多协程并发调 `place`/`nuke` 会看到同一份旧持仓，当前暂未加串行锁。
-- [ ] **模板扩展点与可测试性**：`ctp.templates.trader` 仍在 require 时产生副作用且缺少正式事件钩子（如 `on_rtn_trade` / `on_login`、自定义报单字段入口），导致 `examples/follow/{source,follower}.lua` 需 monkey-patch `S._book`。
 - [ ] **热路径优化（低优先级）**：每个 tick 都 `totable` 全部字段，若后续高频场景成为瓶颈可按需惰性读取。
 - ✅ **示例与仓库杂项**：`examples/pos.lua` 已补上 `service.call("trader", "start")` / `query_position` 返回值检查；`.gitignore` 已忽略临时导出的 `ctp_tick_*.csv`。
 

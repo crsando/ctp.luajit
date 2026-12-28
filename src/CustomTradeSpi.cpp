@@ -98,8 +98,8 @@ void CustomTradeSpi::OnRspUserLogin(
 			pRspUserLogin->FrontID, pRspUserLogin->SessionID, pRspUserLogin->MaxOrderRef);
 
 		// session info
-		this->_trader->front_id = pRspUserLogin->FrontID;
-		this->_trader->session_id = pRspUserLogin->SessionID;
+		__atomic_store_n(&this->_trader->front_id, pRspUserLogin->FrontID, __ATOMIC_RELEASE);
+		__atomic_store_n(&this->_trader->session_id, pRspUserLogin->SessionID, __ATOMIC_RELEASE);
 		snprintf(this->_trader->max_order_ref, sizeof(this->_trader->max_order_ref), "%s", pRspUserLogin->MaxOrderRef);
 		set_state(this->_trader, CTPC_TRADER_LOGGED_IN);
 	}
@@ -200,6 +200,7 @@ CUSTOM_ON(OnRspQryInstrument, CThostFtdcInstrumentField);
 CUSTOM_ON(OnRspOrderInsert, CThostFtdcInputOrderField);
 CUSTOM_ON(OnRspOrderAction, CThostFtdcInputOrderActionField);
 CUSTOM_ON(OnRspQryInstrumentMarginRate, CThostFtdcInstrumentMarginRateField);
+CUSTOM_ON(OnRspQryInstrumentCommissionRate, CThostFtdcInstrumentCommissionRateField);
 CUSTOM_ON(OnRspQryTrade, CThostFtdcTradeField);
 CUSTOM_ON(OnRspQryDepthMarketData, CThostFtdcDepthMarketDataField);
 
@@ -339,7 +340,7 @@ void CustomTradeSpi::OnRspUserLogout(
 	{
 		log_debug("OnRspUserLogout | Success | BrokerID:%s | UserID:%s", this->_trader->broker, this->_trader->user);
 
-        if (this->_trader->state >= CTPC_TRADER_AUTHENTICATED)
+        if (__atomic_load_n(&this->_trader->state, __ATOMIC_ACQUIRE) >= CTPC_TRADER_AUTHENTICATED)
             set_state(this->_trader, CTPC_TRADER_CONNECTED); // connected, not logged in
 	}
 
@@ -375,7 +376,7 @@ int CustomTradeSpi::reqUserLogin()
 	memset(&loginReq, 0, sizeof(loginReq));
 	snprintf(loginReq.BrokerID, sizeof(loginReq.BrokerID), "%s", this->_trader->broker);
 	snprintf(loginReq.UserID, sizeof(loginReq.UserID), "%s", this->_trader->user);
-	snprintf(loginReq.Password, sizeof(loginReq.Password), "%s", this->_trader->password);
+	ctp_trader_get_password(this->_trader, loginReq.Password, sizeof(loginReq.Password));
 	return ctp_trader_ReqUserLogin(this->_trader, &loginReq);
 }
 

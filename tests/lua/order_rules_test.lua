@@ -3,8 +3,9 @@
 package.path = "lua/?.lua;lua/?/init.lua;tests/lua/?.lua;" .. package.path
 
 local t = require "check"
-local ctp = require "ctp"
+local ctp = require "ctp.constants"
 local rules = require "ctp.order_rules"
+t.eq(package.loaded["ctp"], nil, "order_rules does not load libctpc/ctp")
 
 local L, S = ctp.THOST_FTDC_PD_Long, ctp.THOST_FTDC_PD_Short
 local TD, YD = ctp.THOST_FTDC_PSD_Today, ctp.THOST_FTDC_PSD_History
@@ -35,13 +36,26 @@ do
 
     local md = { BidPrice1 = 3965.8, AskPrice1 = 3966.2, LastPrice = 3966,
                  UpperLimitPrice = 4300, LowerLimitPrice = 3500 }
-    t.eq(rules.aggressive_price(md, 0.2, "buy", 2), 3966.6, "buy: ask + 2 ticks")
+    local p_buy, err_buy, meta_buy = rules.aggressive_price(md, 0.2, "buy", 2)
+    t.eq(p_buy, 3966.6, "buy: ask + 2 ticks")
+    t.eq(err_buy, nil, "buy: no err")
+    t.eq(meta_buy and meta_buy.fallback, false, "buy: not fallback")
     t.eq(rules.aggressive_price(md, 0.2, "sell", 2), 3965.4, "sell: bid - 2 ticks")
     t.eq(rules.aggressive_price(md, 0.2, "buy"), 3966.2, "no slip: the ask")
 
     local no_book = { BidPrice1 = DBL_MAX, AskPrice1 = DBL_MAX, LastPrice = 325.9,
                       UpperLimitPrice = DBL_MAX, LowerLimitPrice = DBL_MAX }
-    t.eq(rules.aggressive_price(no_book, 0.1, "buy", 2), 326.1, "empty book: last price, no limits")
+    local p_nb, err_nb = rules.aggressive_price(no_book, 0.1, "buy", 2)
+    t.eq(p_nb, nil, "empty book refused by default")
+    t.eq(err_nb, "no_opponent_quote", "empty book error reason")
+    local p_fb, err_fb, meta_fb = rules.aggressive_price(no_book, 0.1, "buy", 2, { allow_last_fallback = true })
+    t.eq(p_fb, 326.1, "empty book with allow_last_fallback: last price, no limits")
+    t.eq(err_fb, nil, "empty book fallback no err")
+    t.eq(meta_fb and meta_fb.fallback, true, "empty book fallback flagged")
+    local p_sfb, err_sfb, meta_sfb = rules.aggressive_price(no_book, 0.1, "sell", 2, { allow_last_fallback = true })
+    t.eq(p_sfb, 325.7, "empty book sell fallback: last - 2 ticks")
+    t.eq(err_sfb, nil, "empty book sell fallback no err")
+    t.eq(meta_sfb and meta_sfb.fallback, true, "empty book sell fallback flagged")
 
     local at_limit = { BidPrice1 = 3500, AskPrice1 = 4299, LastPrice = 4000,
                        UpperLimitPrice = 4300, LowerLimitPrice = 3500 }
@@ -50,7 +64,11 @@ do
 
     local p, err = rules.aggressive_price({ BidPrice1 = DBL_MAX, AskPrice1 = DBL_MAX, LastPrice = DBL_MAX }, 1, "buy", 2)
     t.eq(p, nil, "no price at all")
-    t.eq(err, "no price", "no price message")
+    t.eq(err, "no_opponent_quote", "no opponent quote message")
+    local p2, err2 = rules.aggressive_price({ BidPrice1 = DBL_MAX, AskPrice1 = DBL_MAX, LastPrice = DBL_MAX }, 1, "buy", 2,
+        { allow_last_fallback = true })
+    t.eq(p2, nil, "no price at all with fallback")
+    t.eq(err2, "no price", "no price message with fallback")
     t.eq(select(2, rules.aggressive_price(nil, 1, "buy")), "no market data", "no md")
     t.eq(select(2, rules.aggressive_price(md, 0, "buy")), "no price tick", "no tick")
     t.eq(select(2, rules.aggressive_price(md, 1, "hold")), "side must be buy or sell", "bad side")

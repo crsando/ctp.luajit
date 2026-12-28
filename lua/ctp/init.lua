@@ -452,11 +452,11 @@ end
 
 -- "disconnected", "connected" or "logged_in"
 function Collector:state()
-    return md_states[tonumber(self.md.state)]
+    return md_states[tonumber(C.ctp_md_state(self.md))]
 end
 
 function Collector:is_ready()
-    return self.md.state == C.CTPC_MD_LOGGED_IN
+    return C.ctp_md_state(self.md) == C.CTPC_MD_LOGGED_IN
 end
 
 -- Ticks dropped because Lua did not keep up.
@@ -533,11 +533,11 @@ end
 
 -- "disconnected", "connected", "authenticated", "logged_in" or "ready"
 function Trader:state()
-    return trader_states[tonumber(self.trader.state)]
+    return trader_states[tonumber(C.ctp_trader_state(self.trader))]
 end
 
 function Trader:is_ready()
-    return self.trader.state == C.CTPC_TRADER_READY
+    return C.ctp_trader_state(self.trader) == C.CTPC_TRADER_READY
 end
 
 -- The struct for CThostFtdcTraderApi::Req<name>, filled from fields.
@@ -617,16 +617,23 @@ local function is_finite_number(v)
 end
 
 -- Insert an order. symbol: InstrumentID; price == 0 (or < 0.0001): LastPrice + IOC,
--- otherwise a limit order good for the day; volume: buy when positive, sell
--- when negative; flag: the offset, THOST_FTDC_OF_* (a byte or a 1-char
--- string). Returns the order's identity, BrokerID / InvestorID / FrontID /
+-- otherwise a limit order (GFD by default, or opts.tif = "IOC"/"FAK"/"FOK");
+-- volume: buy when positive, sell when negative; flag: the offset,
+-- THOST_FTDC_OF_* (a byte or a 1-char string).
+-- opts (optional table):
+--   tif          "GFD" (default for limit) | "IOC" | "FAK" | "FOK"
+--   exchange_id  explicit ExchangeID string (e.g. "CFFEX")
+--   hedge_flag   char byte or 1-char string (default THOST_FTDC_HF_Speculation)
+--   min_volume   positive integer <= |volume| (default 1; >1 with AV switches to VC_MV)
+-- Returns the order's identity, BrokerID / InvestorID / FrontID /
 -- SessionID / OrderRef, as CTP reports it back in OnRtnOrder; or nil and an
 -- error when the order could not be sent.
-function Trader:order_insert(symbol, price, volume, flag)
+function Trader:order_insert(symbol, price, volume, flag, opts)
     if type(symbol) ~= "string" or symbol == "" then
         return nil, "symbol must be a non-empty string"
     end
-    local inst_field = layout("CThostFtdcInputOrderField").by_name.InstrumentID
+    local by_name = layout("CThostFtdcInputOrderField").by_name
+    local inst_field = by_name.InstrumentID
     if inst_field and #symbol >= inst_field[3] then
         return nil, string.format("symbol is longer than %d bytes", inst_field[3] - 1)
     end
@@ -647,29 +654,95 @@ function Trader:order_insert(symbol, price, volume, flag)
     else
         return nil, "flag must be a char byte or 1-character string"
     end
+    if opts ~= nil and type(opts) ~= "table" then
+        return nil, "opts must be a table"
+    end
+
+    local abs_vol = math.abs(volume)
+    local tif = opts and opts.tif or nil
+    local exchange_id = opts and opts.exchange_id or nil
+    local hedge_raw = opts and opts.hedge_flag or nil
+    local min_volume = opts and opts.min_volume or 1
+
+    if tif ~= nil then
+        if tif ~= "GFD" and tif ~= "IOC" and tif ~= "FAK" and tif ~= "FOK" then
+            return nil, "tif must be GFD, IOC, FAK or FOK"
+        end
+    end
+    if exchange_id ~= nil then
+        if type(exchange_id) ~= "string" or exchange_id == "" then
+            return nil, "exchange_id must be a non-empty string"
+        end
+        local ex_field = by_name.ExchangeID
+        if ex_field and #exchange_id >= ex_field[3] then
+            return nil, string.format("exchange_id is longer than %d bytes", ex_field[3] - 1)
+        end
+    end
+    local hedge_flag = string.char(M.THOST_FTDC_HF_Speculation)
+    if hedge_raw ~= nil then
+        if type(hedge_raw) == "number" then
+            if not is_finite_number(hedge_raw) or hedge_raw < 0 or hedge_raw > 255 or hedge_raw % 1 ~= 0 then
+                return nil, "hedge_flag must be a char byte or 1-character string"
+            end
+            hedge_flag = string.char(hedge_raw)
+        elseif type(hedge_raw) == "string" and #hedge_raw == 1 then
+            hedge_flag = hedge_raw
+        else
+            return nil, "hedge_flag must be a char byte or 1-character string"
+        end
+    end
+    if not is_finite_number(min_volume) or min_volume < 1 or min_volume % 1 ~= 0 or min_volume > abs_vol then
+        return nil, "min_volume must be a positive integer <= abs(volume)"
+    end
+
+    local order_price_type, time_cond, vol_cond
+    if price < 0.0001 then
+        if tif == "GFD" then
+            return nil, "last-price order cannot use GFD tif"
+        end
+        order_price_type = M.THOST_FTDC_OPT_LastPrice
+        time_cond = M.THOST_FTDC_TC_IOC
+        vol_cond = (tif == "FOK") and M.THOST_FTDC_VC_CV or M.THOST_FTDC_VC_AV
+    else
+        order_price_type = M.THOST_FTDC_OPT_LimitPrice
+        if tif == nil or tif == "GFD" then
+            time_cond = M.THOST_FTDC_TC_GFD
+            vol_cond = M.THOST_FTDC_VC_AV
+        elseif tif == "IOC" or tif == "FAK" then
+            time_cond = M.THOST_FTDC_TC_IOC
+            vol_cond = M.THOST_FTDC_VC_AV
+        else -- FOK
+            time_cond = M.THOST_FTDC_TC_IOC
+            vol_cond = M.THOST_FTDC_VC_CV
+        end
+    end
+    if min_volume > 1 and vol_cond == M.THOST_FTDC_VC_AV then
+        vol_cond = M.THOST_FTDC_VC_MV
+    end
+
     local ref, err = self:next_order_ref()
     if not ref then return nil, err end
     local fields = {
         InstrumentID = symbol,
         OrderRef = ref,
         Direction = volume > 0 and M.THOST_FTDC_D_Buy or M.THOST_FTDC_D_Sell,
-        VolumeTotalOriginal = math.abs(volume),
+        VolumeTotalOriginal = abs_vol,
         CombOffsetFlag = offset_flag,
-        CombHedgeFlag = string.char(M.THOST_FTDC_HF_Speculation),
-        VolumeCondition = M.THOST_FTDC_VC_AV,
-        MinVolume = 1,
+        CombHedgeFlag = hedge_flag,
+        OrderPriceType = order_price_type,
+        TimeCondition = time_cond,
+        VolumeCondition = vol_cond,
+        MinVolume = min_volume,
         ContingentCondition = M.THOST_FTDC_CC_Immediately,
         ForceCloseReason = M.THOST_FTDC_FCC_NotForceClose,
         IsAutoSuspend = 0,
         UserForceClose = 0,
     }
-    if price < 0.0001 then
-        fields.OrderPriceType = M.THOST_FTDC_OPT_LastPrice
-        fields.TimeCondition = M.THOST_FTDC_TC_IOC -- 立即成交否则撤销
-    else
-        fields.OrderPriceType = M.THOST_FTDC_OPT_LimitPrice
+    if price >= 0.0001 then
         fields.LimitPrice = price
-        fields.TimeCondition = M.THOST_FTDC_TC_GFD -- 当日有效
+    end
+    if exchange_id ~= nil then
+        fields.ExchangeID = exchange_id
     end
     local ok, rc, msg = pcall(self.req, self, "OrderInsert", fields)
     if not ok then return nil, tostring(rc) end
@@ -737,7 +810,7 @@ function Trader:on_password_update(rsp)
     local new_pw = (rsp.field and type(rsp.field.NewPassword) == "string" and rsp.field.NewPassword ~= "")
         and rsp.field.NewPassword or pending
     if type(new_pw) == "string" and #new_pw < ffi.sizeof(self.trader.password) then
-        ffi.copy(self.trader.password, new_pw)
+        C.ctp_trader_set_password(self.trader, new_pw)
         return true
     end
     return false
@@ -759,10 +832,10 @@ end
 
 function Trader:session_info()
     return {
-        BrokerID = ffi.string(self.trader.broker),
-        InvestorID = ffi.string(self.trader.user),
-        FrontID = tonumber(self.trader.front_id),
-        SessionID = tonumber(self.trader.session_id),
+        BrokerID = self.defaults.BrokerID,
+        InvestorID = self.defaults.InvestorID,
+        FrontID = self.session and self.session.FrontID or 0,
+        SessionID = self.session and self.session.SessionID or 0,
     }
 end
 

@@ -13,7 +13,6 @@ local noop = function () end
 local timers = {} -- timer objects created by service.set_timeout, in order
 local calls = {}  -- service.call(self, ...) made by the template
 
-package.loaded["service.scheduler"] = { at = noop }
 local service = {
     uv = uv,
     log = { debug = noop, info = noop, warn = noop, error = noop },
@@ -703,6 +702,237 @@ do
     t.eq(timers[1].active, false, "rollover cancels lingering order timer")
     S.place("buy", "IF2611", 1, { dry_run = true })
     t.eq(qcount, 2, "instrument cache cleared on new trading day")
+end
+
+-- 16. S.submit non-blocking insert (with tif/exchange_id), streaming hooks, and commission rate query
+do
+    local S, rec = load_trader()
+    local trader = S._trader
+    local captured_opts = nil
+    trader.order_insert = function (self, symbol, price, volume, flag, opts)
+        captured_opts = opts
+        return { BrokerID = "9999", InvestorID = "000001", FrontID = 1, SessionID = 9,
+            OrderRef = "000000000901", RequestID = 901 }
+    end
+
+    local order_events, trade_events = {}, {}
+    S.on_order = function (o, kind) order_events[#order_events + 1] = kind .. ":" .. o.state end
+    S.on_trade = function (o, tr) trade_events[#trade_events + 1] = tr.TradeID .. ":" .. (o and o.key or "nil") end
+
+    local o, err = S.submit("IM2612", 6000.2, 1, ctp.THOST_FTDC_OF_Open, { tif = "IOC", exchange_id = "CFFEX" })
+    t.eq(err, nil, "S.submit succeeds without yielding")
+    t.eq(o and o.state, "submitted", "S.submit initial state")
+    t.eq(captured_opts and captured_opts.tif, "IOC", "S.submit passes tif")
+    t.eq(captured_opts and captured_opts.exchange_id, "CFFEX", "S.submit passes exchange_id")
+
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder", req_id = -1, is_last = true,
+        field = { FrontID = 1, SessionID = 9, OrderRef = "000000000901", ExchangeID = "CFFEX",
+            OrderSysID = "SYS901", InstrumentID = "IM2612", Direction = ctp.THOST_FTDC_D_Buy,
+            CombOffsetFlag = "0", LimitPrice = 6000.2, VolumeTotalOriginal = 1, VolumeTraded = 1,
+            OrderStatus = ctp.THOST_FTDC_OST_AllTraded, OrderSubmitStatus = ctp.THOST_FTDC_OSS_Accepted },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnTrade", req_id = -1, is_last = true,
+        field = { TradingDay = "20261103", ExchangeID = "CFFEX", TradeID = "TR901",
+            OrderSysID = "SYS901", Direction = ctp.THOST_FTDC_D_Buy, Volume = 1, Price = 6000.2 },
+    }
+    service.on_idle()
+    t.eq(order_events[1], "OnRtnOrder:filled", "on_order streaming hook fired")
+    t.eq(trade_events[1], "TR901:" .. o.key, "on_trade streaming hook fired")
+
+    -- query_instrument_commission_rate
+    local cr_req_id = nil
+    trader.req = function (self, name, fields)
+        if name == "QryInstrumentCommissionRate" then
+            cr_req_id = 902
+            return 902
+        end
+        return 903
+    end
+    local wait_cr = spawn(S.query_instrument_commission_rate, "IM2612")
+    local deadline = uv.now() + 2000
+    while not cr_req_id and uv.now() < deadline do uv.run("once"); uv.update_time() end
+    t.eq(cr_req_id, 902, "commission rate query sent")
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspQryInstrumentCommissionRate", req_id = 902, is_last = true,
+        field = { InstrumentID = "IM", OpenRatioByMoney = 0.000023, CloseTodayRatioByMoney = 0.00023 },
+    }
+    service.on_idle()
+    local cr = wait_cr()
+    t.eq(cr and cr.CloseTodayRatioByMoney, 0.00023, "commission rate returned")
+
+    -- query_only blocks S.submit
+    local Sq = load_trader({ query_only = true })
+    local qo, qerr = Sq.submit("IM2612", 6000.2, 1, ctp.THOST_FTDC_OF_Open)
+    t.eq(qo, nil, "query_only blocks S.submit")
+    t.eq(qerr, "query only", "query_only S.submit error")
+end
+
+-- 17. S.on_order terminal deduplication, QryOrder hydration silencing startup replay, and RESUME pre-settlement fills
+do
+    local S, rec = load_trader()
+    local order_events, trade_events = {}, {}
+    S.on_order = function (o, kind)
+        order_events[#order_events + 1] = o.key .. ":" .. kind .. ":" .. o.state
+    end
+    S.on_trade = function (o, tr)
+        trade_events[#trade_events + 1] = tr.TradeID .. ":" .. (o and o.key or "nil")
+    end
+
+    -- 17a. Counter rejection double push (OnRspOrderInsert + OnErrRtnOrderInsert) fires S.on_order once
+    local o1 = assert(S.submit("rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open))
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspOrderInsert", req_id = o1.req_id,
+        field = { OrderRef = o1.order_ref, InstrumentID = "rb2601" },
+        rsp_info = { ErrorID = 31, ErrorMsg = "资金不足" },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnErrRtnOrderInsert", req_id = -1,
+        field = { OrderRef = o1.order_ref, InstrumentID = "rb2601" },
+        rsp_info = { ErrorID = 31, ErrorMsg = "资金不足" },
+    }
+    service.on_idle()
+    t.eq(#order_events, 1, "double insert rejection fires on_order once")
+    t.eq(order_events[1], "1:2:1:OnRspOrderInsert:rejected", "insert rejection event")
+
+    -- 17b. Active updates fire every time; OnRtnTrade completing fill fires terminal on_order once,
+    --      silencing trailing OnRtnOrder(AllTraded) and late cancel rejections
+    order_events, trade_events = {}, {}
+    local o2 = assert(S.submit("rb2601", 3500, 2, ctp.THOST_FTDC_OF_Open))
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(2, { OrderStatus = ctp.THOST_FTDC_OST_NoTradeQueueing, VolumeTotalOriginal = 2 }),
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnTrade",
+        field = { ExchangeID = "SHFE", OrderSysID = "  2", TradeID = "T201", Direction = BUY, Volume = 1 },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(2, { OrderStatus = ctp.THOST_FTDC_OST_PartTradedQueueing, VolumeTotalOriginal = 2, VolumeTraded = 1 }),
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnTrade",
+        field = { ExchangeID = "SHFE", OrderSysID = "  2", TradeID = "T202", Direction = BUY, Volume = 1 },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(2, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded, VolumeTotalOriginal = 2, VolumeTraded = 2 }),
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspOrderAction", req_id = 999,
+        field = { ExchangeID = "SHFE", OrderSysID = "  2" },
+        rsp_info = { ErrorID = 26, ErrorMsg = "报单已全成交" },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnErrRtnOrderAction", req_id = -1,
+        field = { ExchangeID = "SHFE", OrderSysID = "  2" },
+        rsp_info = { ErrorID = 26, ErrorMsg = "报单已全成交" },
+    }
+    service.on_idle()
+    t.eq(#trade_events, 2, "both partial trades delivered to on_trade")
+    t.eq(#order_events, 3, "two non-terminal working updates + single terminal filled event")
+    t.eq(order_events[1], "1:2:2:OnRtnOrder:working", "initial working update")
+    t.eq(order_events[2], "1:2:2:OnRtnOrder:working", "partial-fill working update")
+    t.eq(order_events[3], "1:2:2:OnRtnTrade:filled", "terminal filled emitted once on completing trade")
+    t.eq(o2.last_cancel_error and o2.last_cancel_error.error_id, 26, "late cancel error still recorded on book")
+
+    -- 17c. QryOrder hydrates historical terminal orders silently (suppressing trailing Seq=0 replays),
+    --      while emitting once for a pre-existing active order that reached terminal during hydration
+    order_events = {}
+    local o3 = assert(S.submit("rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open))
+    t.eq(o3.key, "1:2:3", "o3 active before QryOrder")
+
+    local qry_sent = false
+    S._trader.req = function (self, name)
+        t.eq(name, "QryOrder", "QryOrder request sent")
+        qry_sent = true
+        return 701
+    end
+    local wait_qry = spawn(S.query_order)
+    local deadline = uv.now() + 2000
+    while not qry_sent and uv.now() < deadline do uv.run("once"); uv.update_time() end
+
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspQryOrder", req_id = 701, is_last = false,
+        field = {
+            FrontID = 1, SessionID = 1, OrderRef = "000000000077",
+            ExchangeID = "SHFE", OrderSysID = "  77", InstrumentID = "rb2601",
+            VolumeTotalOriginal = 1, VolumeTraded = 1,
+            OrderStatus = ctp.THOST_FTDC_OST_AllTraded,
+        },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspQryOrder", req_id = 701, is_last = true,
+        field = order_field(3, { OrderStatus = ctp.THOST_FTDC_OST_Canceled }),
+    }
+    service.on_idle()
+    local rows = wait_qry()
+    t.eq(#rows, 2, "QryOrder returned 2 rows")
+    t.eq(#order_events, 1, "historical terminal 1:1:77 silent; active 1:2:3 emitted once")
+    t.eq(order_events[1], "1:2:3:QryOrder:canceled", "active order settled by QryOrder emits terminal hook")
+
+    -- Trailing Seq=0 startup replays for 1:1:77 and late OnRtnOrder for 1:2:3 must both stay silent
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = {
+            FrontID = 1, SessionID = 1, OrderRef = "000000000077",
+            ExchangeID = "SHFE", OrderSysID = "  77", InstrumentID = "rb2601",
+            VolumeTotalOriginal = 1, VolumeTraded = 0,
+            OrderStatus = ctp.THOST_FTDC_OST_NoTradeQueueing,
+        },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = {
+            FrontID = 1, SessionID = 1, OrderRef = "000000000077",
+            ExchangeID = "SHFE", OrderSysID = "  77", InstrumentID = "rb2601",
+            VolumeTotalOriginal = 1, VolumeTraded = 1,
+            OrderStatus = ctp.THOST_FTDC_OST_AllTraded,
+        },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(3, { OrderStatus = ctp.THOST_FTDC_OST_Canceled }),
+    }
+    service.on_idle()
+    t.eq(#order_events, 1, "trailing replays after QryOrder hydration do not re-fire on_order")
+
+    -- 17d. RESUME incremental fill arriving after OnRspUserLogin and BEFORE OnRspSettlementInfoConfirm
+    --      (while status.state == "disconnected") is delivered without loss
+    order_events, trade_events = {}, {}
+    local o4 = assert(S.submit("rb2601", 3500, 1, ctp.THOST_FTDC_OF_Open))
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(4, { OrderStatus = ctp.THOST_FTDC_OST_NoTradeQueueing }),
+    }
+    service.on_idle()
+    order_events = {}
+
+    rec.ready = false
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnFrontDisconnected", req_id = -1, is_last = true,
+        rsp_info = { ErrorID = 0x1001, ErrorMsg = "disconnect" },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspUserLogin", req_id = 20, is_last = true,
+        field = { FrontID = 1, SessionID = 3, TradingDay = "20261102", UserID = "000001", MaxOrderRef = "0" },
+    }
+    -- Incremental RESUME packets arrive right after login, before settlement confirm sets state="ready"
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnTrade",
+        field = { ExchangeID = "SHFE", OrderSysID = "  4", TradeID = "T401", Direction = BUY, Volume = 1 },
+    }
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(4, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded, VolumeTraded = 1 }),
+    }
+    service.on_idle()
+    t.eq(S.status().state, "disconnected", "still awaiting OnRspSettlementInfoConfirm")
+    t.eq(trade_events[1], "T401:" .. o4.key, "pre-settlement RESUME trade delivered")
+    t.eq(#order_events, 1, "pre-settlement RESUME terminal order delivered once")
+    t.eq(order_events[1], "1:2:4:OnRtnTrade:filled", "terminal fill delivered before settlement confirm")
 end
 
 t.done()

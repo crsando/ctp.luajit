@@ -14,7 +14,10 @@
         int req_id_ = __atomic_add_fetch(&(trader)->req_id, 1, __ATOMIC_RELAXED); \
         int rc_ = api_->Req ## cmd(field, req_id_); \
         if (rc_ != 0) { \
-            log_warn("Req%s | req_id: %d | failed: %d", #cmd, req_id_, rc_); \
+            if (rc_ == CTPC_E_PENDING || rc_ == CTPC_E_RATE) \
+                log_debug("Req%s | req_id: %d | throttled: %d", #cmd, req_id_, rc_); \
+            else \
+                log_warn("Req%s | req_id: %d | failed: %d", #cmd, req_id_, rc_); \
             return rc_ < 0 ? rc_ : CTPC_E_UNKNOWN; \
         } \
         log_debug("Req%s | req_id: %d", #cmd, req_id_); \

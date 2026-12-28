@@ -16,6 +16,7 @@
 #include "CustomTradeSpi.h"
 
 #include "assert.h"
+#include "uv.h"
 
 extern "C" {
 #include "log.h"
@@ -264,7 +265,7 @@ int ctp_md_start(ctp_md_t * md) {
 	// 我们需要保存这个member变量，这个变量在Login的过程中有用到
 	pMdUserSpi->g_pMdUserApi = pMdUserApi;
 	pMdUserSpi->_md = md;
-	md->state = CTPC_MD_DISCONNECTED;
+	__atomic_store_n(&md->state, CTPC_MD_DISCONNECTED, __ATOMIC_RELEASE);
 	pMdUserSpi->g_pMdUserApi->RegisterSpi(pMdUserSpi);               // 注册事件类
 	pMdUserSpi->g_pMdUserApi->RegisterFront(md->front_addr);           // 设置行情前置地址
 	
@@ -303,7 +304,7 @@ int ctp_md_stop(ctp_md_t * md) {
     if (dropped > 0)
         log_debug("ctp_md_stop | dropped %d pending messages", dropped);
 
-    md->state = CTPC_MD_DISCONNECTED;
+    __atomic_store_n(&md->state, CTPC_MD_DISCONNECTED, __ATOMIC_RELEASE);
 
     return 1;
 }
@@ -337,7 +338,7 @@ ctp_md_t * ctp_md_init(ctp_md_t * md, const char front_addr[], const char broker
     md->_spi = NULL;
     md->_flow = NULL;
 
-	md->state = CTPC_MD_DISCONNECTED;
+	__atomic_store_n(&md->state, CTPC_MD_DISCONNECTED, __ATOMIC_RELEASE);
 	md->production_mode = true;
 	md->md_lib[0] = '\0';
 
@@ -380,7 +381,7 @@ ctp_trader_t * ctp_trader_init(
     ctp_copy_field(trader->front_addr, sizeof(trader->front_addr), front_addr, "front_addr");
     ctp_copy_field(trader->broker, sizeof(trader->broker), broker, "broker");
     ctp_copy_field(trader->user, sizeof(trader->user), user, "user");
-    ctp_copy_field(trader->password, sizeof(trader->password), password, "password");
+    ctp_trader_set_password(trader, password);
     ctp_copy_field(trader->app_id, sizeof(trader->app_id), app_id, "app_id");
     ctp_copy_field(trader->auth_code, sizeof(trader->auth_code), auth_code, "auth_code");
     trader->production_mode = true;
@@ -398,9 +399,9 @@ int ctp_trader_start(ctp_trader_t * trader) {
     if (!ctp_front_addr_ok(trader->front_addr))
         return 0;
 
-    trader->state = CTPC_TRADER_DISCONNECTED;
-    trader->front_id = 0;
-    trader->session_id = 0;
+    __atomic_store_n(&trader->state, CTPC_TRADER_DISCONNECTED, __ATOMIC_RELEASE);
+    __atomic_store_n(&trader->front_id, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&trader->session_id, 0, __ATOMIC_RELEASE);
 
     char flow_path[256];
     struct ctp_flow * flow = ctp_flow_acquire("ctp_trader", trader->broker, trader->user, flow_path, sizeof(flow_path));
@@ -425,8 +426,7 @@ int ctp_trader_start(ctp_trader_t * trader) {
     trader->_api = (void *)pTradeUserApi;
     trader->_flow = (void *)flow;
 	pTradeUserApi->RegisterSpi(pTradeSpi);                      // 注册事件类
-	pTradeUserApi->SubscribePublicTopic(THOST_TERT_RESTART);    // 订阅公共流
-	pTradeUserApi->SubscribePrivateTopic(THOST_TERT_RESTART);   // 订阅私有流
+	pTradeUserApi->SubscribePrivateTopic(THOST_TERT_RESUME);    // 仅订阅私有流（配合按实例 flow 目录：新启 Seq=0，断线重连断点续传）
 	pTradeUserApi->RegisterFront(trader->front_addr);              // 设置交易前置地址
 
 	_api(trader)->Init();
@@ -456,7 +456,7 @@ int ctp_trader_stop(ctp_trader_t * trader) {
     if (dropped > 0)
         log_debug("ctp_trader_stop | dropped %d pending messages", dropped);
 
-    trader->state = CTPC_TRADER_DISCONNECTED;
+    __atomic_store_n(&trader->state, CTPC_TRADER_DISCONNECTED, __ATOMIC_RELEASE);
 
     return 1;
 }
@@ -468,6 +468,11 @@ void ctp_trader_free(ctp_trader_t * trader) {
     if (trader->mq != NULL) {
         msgq_delete(trader->mq);
         trader->mq = NULL;
+    }
+    if (trader->_lock != NULL) {
+        uv_mutex_destroy((uv_mutex_t *)trader->_lock);
+        free(trader->_lock);
+        trader->_lock = NULL;
     }
     free(trader);
 }

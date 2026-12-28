@@ -6,7 +6,12 @@
 --   S.unsubscribe(symbols)
 --   S.status()                 状态、重连次数、最近一次错误等
 --   S.trading_day()            最近一次登录返回的交易日（YYYYMMDD），未登录时为 nil
+--   S.get_quotes()             最新成交价表 symbol -> LastPrice（向后兼容）
+--   S.get_quote(symbol)        完整一档盘口表（按合约原地复用，零每 tick 分配）
+--   S.get_books()              全部合约的一档盘口表 symbol -> quote_table
 --   S.on_tick(tick)            每个 tick 调用一次，由使用者覆盖
+--   S.on_health_alert(kind, detail)  丢包增量或行情断流告警回调（可选）
+--   S.check_health(now_ms)     检查丢包与行情断流并按需触发告警
 --
 -- 启动成功之后的断线由 CTP 自动重连、libctpc 自动重新登录，登录后按订阅集合
 -- 重新订阅，不需要使用者处理。
@@ -27,8 +32,31 @@ local collector = ctp.new_collector(config.server)
     :async(service.get_async())
 S._collector = collector -- expose
 
-local quotes = {}
+local quotes = {}        -- symbol -> LastPrice (backward-compatible)
+local books = {}         -- symbol -> reusable L1 quote table (zero per-tick alloc)
 local subscriptions = {} -- symbol -> true: 应当订阅的合约，跨重连保留
+local health = {
+    last_dropped = 0,
+    last_tick_ms = nil,
+    stall_ms = tonumber(config.stall_ms) or 0,
+    stall_alerted = false,
+}
+
+local function now_ms()
+    if service.uv and service.uv.now then
+        return service.uv.now()
+    end
+    return os.time() * 1000
+end
+
+local function emit_health_alert(kind, detail)
+    local fn = S.on_health_alert
+    if type(fn) ~= "function" then return end
+    local ok, err = pcall(fn, kind, detail)
+    if not ok then
+        service.log.error("collector | on_health_alert(%s) failed: %s", tostring(kind), tostring(err))
+    end
+end
 
 -- state: stopped | starting | ready | disconnected
 local status = {
@@ -193,7 +221,33 @@ end
 function E.OnRtnDepthMarketData(rsp)
     local tick = rsp.field
     if not tick then return end
-    quotes[tick.InstrumentID] = tick.LastPrice
+    local sym = tick.InstrumentID
+    local ts = now_ms()
+    health.last_tick_ms = ts
+    health.stall_alerted = false
+    if sym then
+        quotes[sym] = tick.LastPrice
+        local b = books[sym]
+        if not b then
+            b = {}
+            books[sym] = b
+        end
+        b.symbol = sym
+        b.last = tick.LastPrice
+        b.bid = tick.BidPrice1
+        b.ask = tick.AskPrice1
+        b.bid_vol = tick.BidVolume1
+        b.ask_vol = tick.AskVolume1
+        b.upper_limit = tick.UpperLimitPrice
+        b.lower_limit = tick.LowerLimitPrice
+        b.volume = tick.Volume
+        b.turnover = tick.Turnover
+        b.oi = tick.OpenInterest
+        b.update_time = tick.UpdateTime
+        b.update_millisec = tick.UpdateMillisec
+        b.trading_day = tick.TradingDay
+        b.recv_ts = ts
+    end
     -- 这个 on_tick 有可能会被改变，我们每次要取最新的函数，然后pcall
     local ok, err = pcall(S.on_tick, tick)
     if not ok then
@@ -276,6 +330,7 @@ function S.unsubscribe(symbols)
         if subscriptions[symbol] then
             subscriptions[symbol] = nil
             quotes[symbol] = nil
+            books[symbol] = nil
             gone[#gone + 1] = symbol
         end
     end
@@ -310,11 +365,51 @@ function S.get_quotes()
     return quotes
 end
 
+function S.get_quote(symbol)
+    return books[symbol]
+end
+
+function S.get_books()
+    return books
+end
+
+function S.set_stall_threshold(ms)
+    health.stall_ms = tonumber(ms) or 0
+    health.stall_alerted = false
+end
+
+-- 检查丢包增量与行情断流；可在外部定时巡检，也在 on_idle 后自动检查丢包增量。
+function S.check_health(cur_ms)
+    local ok = true
+    local dropped = tonumber(collector:ticks_dropped()) or 0
+    if dropped > health.last_dropped then
+        local delta = dropped - health.last_dropped
+        health.last_dropped = dropped
+        ok = false
+        emit_health_alert("ticks_dropped", { delta = delta, total = dropped })
+    end
+    if health.stall_ms > 0 and status.state == "ready" and next(subscriptions) ~= nil
+        and health.last_tick_ms ~= nil then
+        local tnow = cur_ms or now_ms()
+        local idle = tnow - health.last_tick_ms
+        if idle > health.stall_ms then
+            ok = false
+            if not health.stall_alerted then
+                health.stall_alerted = true
+                emit_health_alert("feed_stall", { idle_ms = idle, last_tick_ms = health.last_tick_ms })
+            end
+        end
+    end
+    return ok
+end
+
 -- placeholder
 -- default implementation, needs reload
 function S.on_tick(tick)
     -- do nothing
 end
+
+S.on_health_alert = nil
 
 function service.on_idle()
     while true do
@@ -326,6 +421,12 @@ function service.on_idle()
         else
             service.log.debug("collector | unhandled %s", rsp.func_name)
         end
+    end
+    local dropped = tonumber(collector:ticks_dropped()) or 0
+    if dropped > health.last_dropped then
+        local delta = dropped - health.last_dropped
+        health.last_dropped = dropped
+        emit_health_alert("ticks_dropped", { delta = delta, total = dropped })
     end
 end
 

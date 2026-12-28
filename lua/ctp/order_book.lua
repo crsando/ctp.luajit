@@ -87,12 +87,16 @@ function M.make_sys_key(exchange_id, order_sys_id)
     return exch .. ":" .. sys
 end
 
--- Trade deduplication key: ExchangeID:TradeID:Direction.
+-- Trade deduplication key: [TradingDay:]ExchangeID:TradeID:Direction.
 -- Self-trades share a TradeID on both sides on most exchanges, so Direction
--- must be part of the key.
-function M.make_trade_key(exchange_id, trade_id, direction)
+-- must be part of the key; optional trading_day guards against cross-day reuse.
+function M.make_trade_key(exchange_id, trade_id, direction, trading_day)
     local exch, tid = trim(exchange_id), trim(trade_id)
     if exch == "" or tid == "" then return nil end
+    local day = trim(trading_day)
+    if day ~= "" then
+        return day .. ":" .. exch .. ":" .. tid .. ":" .. tostring(direction or "")
+    end
     return exch .. ":" .. tid .. ":" .. tostring(direction or "")
 end
 
@@ -584,7 +588,9 @@ end
 function Book:on_rtn_trade(field)
     if not field then return nil, false, false end
 
-    local tkey = M.make_trade_key(field.ExchangeID, field.TradeID, field.Direction)
+    local day = trim(field.TradingDay)
+    if day == "" then day = self.trading_day end
+    local tkey = M.make_trade_key(field.ExchangeID, field.TradeID, field.Direction, day)
     if tkey then
         if self.trades_seen[tkey] then
             return nil, false, true
@@ -692,6 +698,198 @@ function Book:on_order_action_error(field, rsp_info, req_id)
         order.last_cancel_error = { error_id = err_id, reason = reason }
     end
     return order, err_id, reason
+end
+
+-- Silently hydrate the book from QryOrder / QryTrade reconciliation snapshots
+-- on startup or reconnect. Updates indexes, trade dedup set, orphan trades and
+-- order states without emitting live timer/cancel/settle actions.
+function Book:hydrate_from_query(orders, trades)
+    local stats = { orders = 0, trades = 0, duplicates = 0 }
+
+    for _, field in ipairs(orders or {}) do
+        if type(field) == "table" then
+            local key = M.make_key(field.FrontID, field.SessionID, field.OrderRef)
+            if key then
+                local order = self.orders[key]
+                local created = false
+                if not order then
+                    created = true
+                    order = {
+                        key = key,
+                        front_id = field.FrontID,
+                        session_id = field.SessionID,
+                        order_ref = field.OrderRef,
+                        broker_id = field.BrokerID,
+                        investor_id = field.InvestorID,
+                        exchange_id = nil,
+                        order_sys_id = nil,
+                        req_id = nil,
+                        symbol = trim(field.InstrumentID),
+                        direction = field.Direction,
+                        offset = field.CombOffsetFlag,
+                        price = field.LimitPrice,
+                        volume_original = tonumber(field.VolumeTotalOriginal) or 0,
+                        volume_traded = 0,
+                        volume_traded_by_trades = 0,
+                        trades = {},
+                        state = "submitted",
+                        terminal = false,
+                        settled = true, -- query-hydrated historical order: never fires live settle
+                        settle_result = nil,
+                        reason = nil,
+                        error_id = nil,
+                        status_msg = nil,
+                        order_status = nil,
+                        submit_status = nil,
+                        last_cancel_error = nil,
+                        is_local = false,
+                        raw = nil,
+                        timeout_ms = nil,
+                        cancel_timeout_ms = M.DEFAULT_CANCEL_TIMEOUT_MS,
+                        cancel_retry_ms = M.DEFAULT_CANCEL_RETRY_MS,
+                        max_cancel_retries = M.DEFAULT_MAX_CANCEL_RETRIES,
+                        timer_phase = nil,
+                        timer_ms = nil,
+                        cancel_remaining_ms = nil,
+                        cancel_sent = false,
+                        cancel_attempts = 0,
+                        on_settle = nil,
+                    }
+                    self.orders[key] = order
+                end
+
+                order.raw = field
+                if field.StatusMsg ~= nil and field.StatusMsg ~= "" then
+                    order.status_msg = field.StatusMsg
+                end
+                if field.OrderStatus ~= nil then
+                    order.order_status = to_byte(field.OrderStatus)
+                end
+                if field.OrderSubmitStatus ~= nil then
+                    order.submit_status = to_byte(field.OrderSubmitStatus)
+                end
+                local orig = tonumber(field.VolumeTotalOriginal)
+                if order.volume_original == 0 and orig and orig > 0 then
+                    order.volume_original = orig
+                end
+                local vt = tonumber(field.VolumeTraded)
+                if vt and vt > order.volume_traded then
+                    order.volume_traded = vt
+                end
+
+                local sys_key = M.make_sys_key(field.ExchangeID, field.OrderSysID)
+                if sys_key then
+                    order.exchange_id = trim(field.ExchangeID)
+                    order.order_sys_id = field.OrderSysID
+                    self.by_sys[sys_key] = key
+
+                    local orphans = self.orphan_trades[sys_key]
+                    if orphans then
+                        self.orphan_trades[sys_key] = nil
+                        for i = 1, #orphans do
+                            local tf = orphans[i]
+                            order.trades[#order.trades + 1] = tf
+                            local vol = tonumber(tf.Volume) or 0
+                            order.volume_traded_by_trades = order.volume_traded_by_trades + vol
+                            if order.volume_traded_by_trades > order.volume_traded then
+                                order.volume_traded = order.volume_traded_by_trades
+                            end
+                        end
+                    end
+                end
+
+                if not order.terminal then
+                    local ost = to_byte(field.OrderStatus)
+                    local oss = to_byte(field.OrderSubmitStatus)
+                    local new_state, reason = nil, nil
+                    if oss == OSS_InsertRejected then
+                        new_state, reason = "rejected", order.status_msg or "insert rejected"
+                    elseif ost == OST_AllTraded
+                        or (order.volume_original > 0 and order.volume_traded_by_trades >= order.volume_original) then
+                        new_state = "filled"
+                    elseif ost == OST_Canceled
+                        or ost == OST_PartTradedNotQueueing
+                        or ost == OST_NoTradeNotQueueing then
+                        new_state, reason = "canceled", order.status_msg
+                    elseif ost == OST_NoTradeQueueing
+                        or ost == OST_PartTradedQueueing
+                        or ost == OST_NotTouched
+                        or ost == OST_Touched then
+                        if order.state == "pending" or order.state == "submitted" then
+                            order.state = "working"
+                        end
+                    elseif ost == OST_Unknown then
+                        if order.state == "pending" then
+                            order.state = "submitted"
+                        end
+                    end
+
+                    if new_state then
+                        if TERMINAL[new_state] then
+                            -- For newly hydrated historical entries (settled == true), transition
+                            -- updates state/terminal/indexes silently; for a pre-existing unsettled
+                            -- local order, it also disarms its timer and emits settle.
+                            transition(self, order, new_state, reason)
+                            if created then
+                                order.settle_result = new_state
+                            end
+                        else
+                            order.state = new_state
+                            if reason ~= nil and reason ~= "" then order.reason = reason end
+                        end
+                    end
+                end
+                stats.orders = stats.orders + 1
+            end
+        end
+    end
+
+    for _, field in ipairs(trades or {}) do
+        if type(field) == "table" then
+            local day = trim(field.TradingDay)
+            if day == "" then day = self.trading_day end
+            local tkey = M.make_trade_key(field.ExchangeID, field.TradeID, field.Direction, day)
+            local is_dup = false
+            if tkey then
+                if self.trades_seen[tkey] then
+                    is_dup = true
+                    stats.duplicates = stats.duplicates + 1
+                else
+                    self.trades_seen[tkey] = true
+                end
+            end
+
+            if not is_dup then
+                stats.trades = stats.trades + 1
+                local sys_key = M.make_sys_key(field.ExchangeID, field.OrderSysID)
+                if sys_key then
+                    local key = self.by_sys[sys_key]
+                    local order = key and self.orders[key] or nil
+                    if order then
+                        order.trades[#order.trades + 1] = field
+                        local vol = tonumber(field.Volume) or 0
+                        order.volume_traded_by_trades = order.volume_traded_by_trades + vol
+                        if order.volume_traded_by_trades > order.volume_traded then
+                            order.volume_traded = order.volume_traded_by_trades
+                        end
+                        if not order.terminal and order.volume_original > 0
+                            and order.volume_traded_by_trades >= order.volume_original then
+                            transition(self, order, "filled")
+                        end
+                    else
+                        local list = self.orphan_trades[sys_key]
+                        if not list then
+                            list = {}
+                            self.orphan_trades[sys_key] = list
+                        end
+                        list[#list + 1] = field
+                    end
+                end
+            end
+        end
+    end
+
+    return stats
 end
 
 function Book:get(key)

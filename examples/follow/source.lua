@@ -1,6 +1,7 @@
 -- Source (account A) service: wraps ctp.templates.trader in read-only mode
--- (query_only = true), filters out startup RESTART historical trades via
--- follow_rules.new_tracker(), and forwards each new live OnRtnTrade to target.
+-- (query_only = true), filters out startup historical trades (replayed from
+-- Seq = 0 on a fresh flow directory) via follow_rules.new_tracker(), and
+-- forwards each new live OnRtnTrade to target.
 --
 -- config:
 --   server      CTP trader account config (required)
@@ -51,8 +52,8 @@ function book:on_rtn_trade(field)
     return o, became, dup
 end
 
--- Seed today's existing trades via QryTrade (covering any RESTART replays that
--- haven't arrived yet) and arm live forwarding.
+-- Seed today's existing trades via QryTrade (covering any startup Seq = 0
+-- replays that haven't arrived yet) and arm live forwarding.
 function S.arm()
     local trades, err = S.query_trade()
     if not trades then

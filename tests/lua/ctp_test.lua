@@ -70,7 +70,7 @@ do
     t.eq(gbk.to_utf8("\255\255x"), "\255\255x", "invalid input returned as is")
     t.eq(gbk.to_utf8(string.rep("\196\227", 40)), string.rep("你", 40), "long string")
     t.eq(gbk.to_utf8("\162\227"), "€", "GB18030 euro sign")
-    -- glibc GB18030 maps 0x80 -> € (1 byte -> 3 UTF-8 bytes); macOS libiconv treats 0x80 as EILSEQ
+    -- Some iconv implementations map 0x80 to € (1 byte -> 3 UTF-8 bytes); others reject it.
     local euro_single = gbk.to_utf8("\128")
     t.eq(euro_single == "€" or euro_single == "\128", true, "0x80 never fails with E2BIG")
 
@@ -305,6 +305,44 @@ do
     t.eq(sent.TimeCondition, ctp.THOST_FTDC_TC_IOC, "price 0: IOC")
     t.eq(sent.LimitPrice, 0, "price 0: no limit price")
 
+    -- limit IOC/FAK/FOK, ExchangeID, HedgeFlag, MinVolume and opts validation
+    o = trader:order_insert("IM2509", 6000.2, 3, ctp.THOST_FTDC_OF_Open, {
+        tif = "IOC", exchange_id = "CFFEX", hedge_flag = ctp.THOST_FTDC_HF_Hedge, min_volume = 2,
+    })
+    t.eq(o.OrderRef, "000000000106", "limit IOC ref")
+    t.eq(sent.OrderPriceType, ctp.THOST_FTDC_OPT_LimitPrice, "limit IOC price type")
+    t.eq(sent.LimitPrice, 6000.2, "limit IOC price")
+    t.eq(sent.TimeCondition, ctp.THOST_FTDC_TC_IOC, "limit IOC time condition")
+    t.eq(sent.VolumeCondition, ctp.THOST_FTDC_VC_MV, "min_volume > 1 switches to VC_MV")
+    t.eq(sent.MinVolume, 2, "min_volume set")
+    t.eq(sent.ExchangeID, "CFFEX", "explicit ExchangeID set")
+    t.eq(sent.CombHedgeFlag, string.char(ctp.THOST_FTDC_HF_Hedge), "explicit hedge_flag set")
+
+    o = trader:order_insert("IM2509", 6000.2, 2, ctp.THOST_FTDC_OF_Open, { tif = "FAK" })
+    t.eq(o.OrderRef, "000000000107", "limit FAK ref")
+    t.eq(sent.TimeCondition, ctp.THOST_FTDC_TC_IOC, "FAK time condition")
+    t.eq(sent.VolumeCondition, ctp.THOST_FTDC_VC_AV, "FAK volume condition")
+
+    o = trader:order_insert("IM2509", 6000.2, 2, ctp.THOST_FTDC_OF_Open, { tif = "FOK" })
+    t.eq(o.OrderRef, "000000000108", "limit FOK ref")
+    t.eq(sent.TimeCondition, ctp.THOST_FTDC_TC_IOC, "FOK time condition")
+    t.eq(sent.VolumeCondition, ctp.THOST_FTDC_VC_CV, "FOK volume condition")
+
+    local ref_before_bad = trader.order_ref
+    t.eq((trader:order_insert("IM2509", 6000, 1, "0", { tif = "BAD" })), nil, "bad tif refused")
+    t.eq((trader:order_insert("IM2509", 0, 1, "0", { tif = "GFD" })), nil, "last-price + GFD refused")
+    t.eq((trader:order_insert("IM2509", 6000, 1, "0", { exchange_id = "" })), nil, "empty exchange_id refused")
+    t.eq((trader:order_insert("IM2509", 6000, 1, "0", { exchange_id = string.rep("E", 30) })), nil, "oversized exchange_id refused")
+    t.eq((trader:order_insert("IM2509", 6000, 1, "0", { min_volume = 2 })), nil, "min_volume > volume refused")
+    t.eq((trader:order_insert("IM2509", 6000, 1, "0", "not-a-table")), nil, "non-table opts refused")
+    t.eq(trader.order_ref, ref_before_bad, "invalid opts spend no ref")
+
+    -- ctp.constants matches generated cdefs constants
+    local consts = require "ctp.constants"
+    for k, v in pairs(consts) do
+        t.eq(ctp[k], v, "ctp.constants." .. k .. " matches cdefs")
+    end
+
     -- order_cancel: prefers ExchangeID+OrderSysID (keeping raw spaces), falls
     -- back to the order's own FrontID+SessionID+OrderRef when OrderSysID is absent
     local cancel_sent
@@ -356,6 +394,9 @@ do
     local msg = tr:recv(false)
     t.eq(msg and msg.func_name, "OnRspUserLogin", "login message received")
     t.eq(tr.session and tr.session.SessionID, 77, "recv sets the session")
+    local sinfo = tr:session_info()
+    t.eq(sinfo.FrontID, 5, "session_info FrontID from Lua session")
+    t.eq(sinfo.SessionID, 77, "session_info SessionID from Lua session")
     t.eq(tr:next_order_ref(), "000000000042", "recv grants MaxOrderRef")
 
     -- recv commits password on OnRspUserPasswordUpdate

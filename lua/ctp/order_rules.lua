@@ -3,14 +3,15 @@
 --
 --   valid_price(p)                                  CTP marks no price with DBL_MAX
 --   round_tick(p, tick)
---   aggressive_price(md, tick, side, slip_ticks)    price that crosses the book
+--   aggressive_price(md, tick, side, slip_ticks, opts)
+--                                                   price that crosses the book
 --   close_plan(positions, symbol, side, exchange, volume, opts)
 --                                                   legs { offset, volume } to place
 --
 -- side is "buy" or "sell". positions are CThostFtdcInvestorPositionField
 -- rows (query_position), md a CThostFtdcDepthMarketDataField
 -- (query_depth_market_data).
-local ctp = require "ctp"
+local ctp = require "ctp.constants"
 
 local M = {}
 
@@ -37,27 +38,45 @@ function M.round_tick(p, tick)
 end
 
 -- A limit price that should fill at once: the opposite best (ask to buy,
--- bid to sell; the last price when that side is empty), slip_ticks further,
--- within the price limits. nil and an error when md has no usable price.
-function M.aggressive_price(md, tick, side, slip_ticks)
+-- bid to sell), slip_ticks further, within the price limits.
+-- By default refuses empty opposite quotes (limit-up/down lock) and returns
+-- nil, "no_opponent_quote" so strategies do not blindly chase locked books.
+-- Pass opts = { allow_last_fallback = true } to opt into falling back to
+-- LastPrice (e.g. emergency flatten queueing), which is flagged in the third
+-- return value: price, nil, { fallback = true|false }.
+function M.aggressive_price(md, tick, side, slip_ticks, opts)
     if not md then return nil, "no market data" end
     if not (type(tick) == "number" and tick > 0) then return nil, "no price tick" end
+    if opts ~= nil and type(opts) ~= "table" then return nil, "opts must be a table" end
     slip_ticks = slip_ticks or 0
-    local base, price
+    local allow_fallback = opts ~= nil and opts.allow_last_fallback == true
+    local base, price, fallback
     if side == "buy" then
-        base = M.valid_price(md.AskPrice1) and md.AskPrice1 or md.LastPrice
-        if not M.valid_price(base) then return nil, "no price" end
+        if M.valid_price(md.AskPrice1) then
+            base, fallback = md.AskPrice1, false
+        elseif allow_fallback then
+            if not M.valid_price(md.LastPrice) then return nil, "no price" end
+            base, fallback = md.LastPrice, true
+        else
+            return nil, "no_opponent_quote"
+        end
         price = M.round_tick(base + slip_ticks * tick, tick)
         if M.valid_price(md.UpperLimitPrice) then price = math.min(price, md.UpperLimitPrice) end
     elseif side == "sell" then
-        base = M.valid_price(md.BidPrice1) and md.BidPrice1 or md.LastPrice
-        if not M.valid_price(base) then return nil, "no price" end
+        if M.valid_price(md.BidPrice1) then
+            base, fallback = md.BidPrice1, false
+        elseif allow_fallback then
+            if not M.valid_price(md.LastPrice) then return nil, "no price" end
+            base, fallback = md.LastPrice, true
+        else
+            return nil, "no_opponent_quote"
+        end
         price = M.round_tick(base - slip_ticks * tick, tick)
         if M.valid_price(md.LowerLimitPrice) then price = math.max(price, md.LowerLimitPrice) end
     else
         return nil, "side must be buy or sell"
     end
-    return price
+    return price, nil, { fallback = fallback }
 end
 
 -- The position side an order of this side closes: buying closes shorts.

@@ -393,6 +393,7 @@ orphan_trades[exch .. ":" .. sysid] = { trade, ... }                         -- 
   - 和 vn.py 的行为一致；
   - 不依赖 flow 目录的持久化。ctp.luajit 在 Linux 上把 flow 放在 `/dev/shm`，重启后就没了，所以 RESUME 不可靠。
 - 只有遇到回放量太大、登录太慢的情况，才考虑 QUICK 加上登录后查询。
+- *后续演进更新*：引入 `src/flow.c` 按实例分配全新 `<pid>-<seq>/` 目录并在 `stop()` 自动清理后，`libctpc` 已移除公有流订阅并将私有流升级为固定 `THOST_TERT_RESUME`——进程新启 `start()` 时从空白 `Private.con`（`Seq = 0`）拉取当日流且无残留脏 `.con` 风险，盘中断线重连则直接按当前实例目录的 `Private.con` 增量断点续传。
 
 ### 5.5 报单语义按交易所区分
 

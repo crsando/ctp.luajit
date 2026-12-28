@@ -90,16 +90,19 @@ test_long_name(void) {
 
 static void
 test_drain(void) {
-    ctp_trader_t *t = ctp_trader_new();
+    ctp_trader_t t = { .mq = msgq_new() };
+    CHECK(t.mq != NULL, "queue allocation failed");
+    if (t.mq == NULL)
+        return;
+
     char field[16] = "payload";
     for (int i = 0; i < 5; i++)
-        ctp_trader_send(t, ctp_rsp_new("OnRtnOrder", "F", i, true, field, sizeof(field), NULL, 0));
-    CHECK(ctp_trader_drain(t) == 5, "drain count");
-    CHECK(ctp_trader_recv(t, false) == NULL, "queue not empty after drain");
-    CHECK(ctp_trader_drain(t) == 0, "second drain");
+        ctp_trader_send(&t, ctp_rsp_new("OnRtnOrder", "F", i, true, field, sizeof(field), NULL, 0));
+    CHECK(ctp_trader_drain(&t) == 5, "drain count");
+    CHECK(ctp_trader_recv(&t, false) == NULL, "queue not empty after drain");
+    CHECK(ctp_trader_drain(&t) == 0, "second drain");
 
-    msgq_delete(t->mq);
-    free(t);
+    msgq_delete(t.mq);
 }
 
 int

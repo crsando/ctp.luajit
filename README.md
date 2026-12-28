@@ -195,13 +195,14 @@ macOS 上已知的差异只有两处：CTP SDK 的输出改道不做（等同 `C
 
 ### Flow 文件目录与同账号多进程
 
-CTP 交易侧固定使用 `THOST_TERT_RESTART`，行情和交易实例在 `start()` 时各自独占一个子目录：
+CTP 交易侧不订阅公有流，私有流固定使用 `THOST_TERT_RESUME`，行情和交易实例在 `start()` 时各自独占一个子目录：
 
 ```text
 <CTPC_FLOW_DIR 或默认根目录>/<ctp_md|ctp_trader>/<broker>/<user>/<pid>-<seq>/
 ```
 
 - 默认根目录：Linux 为 `/dev/shm`，macOS 为 `$TMPDIR`（兜底 `/tmp`）；`CTPC_FLOW_DIR` 可覆盖根目录（须为绝对路径，不建议指向 NFS）。
+- 与 `THOST_TERT_RESUME` 的协同：进程首次 `start()` 时在全新目录初始化 `Private.con`（`Seq = 0`，拉取当日流重建订单簿，无陈旧 `.con` 污染风险）；运行期 TCP 闪断自动重连时复用当前实例目录的 `Private.con`（`Seq = N`），仅断点续传断线期间的增量回报，不会重复回放全天历史流。
 - 本机多进程或同进程多实例共用同一账号时无需手动分配不同的 `CTPC_FLOW_DIR`，不会互相写坏 `.con` 文件。
 - 每个实例目录通过 `.lock` 的 `flock` 标记存活：正常 `stop()` 后自动清理 `*.con`、`.lock` 及叶子目录；异常崩溃（如 `SIGKILL`）遗留的目录会在下次 `start()` 时按 `flock` 自动回收。
 - 同账号多进程同时在线仍受期货公司柜台约束（最大并发会话数、跨进程查询频控 ErrorID 90，以及多写端持仓竞态；辅助/查询/监听进程建议开启 `query_only = true`）。

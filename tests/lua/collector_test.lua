@@ -182,4 +182,59 @@ do
     start_result = { collector }
 end
 
+-- 8. full L1 quote cache (reused in-place) and health alert callbacks
+do
+    S.on_tick = function () end
+    local co, results = spawn()
+    feed({ "OnFrontConnected" }, { "OnRspUserLogin", 0, { TradingDay = "20261104" } })
+    t.eq(results(), true, "started for L1/health test")
+    t.eq(S.subscribe("IM2612"), true, "subscribed IM2612")
+
+    feed({ "OnRtnDepthMarketData", nil, {
+        InstrumentID = "IM2612", LastPrice = 6000.2,
+        BidPrice1 = 6000.0, AskPrice1 = 6000.4, BidVolume1 = 5, AskVolume1 = 8,
+        UpperLimitPrice = 6600.0, LowerLimitPrice = 5400.0,
+        Volume = 100, Turnover = 120000000, OpenInterest = 50000,
+        UpdateTime = "09:30:01", UpdateMillisec = 500, TradingDay = "20261104",
+    } })
+    local q1 = S.get_quote("IM2612")
+    t.eq(q1 ~= nil and q1.bid == 6000.0 and q1.ask == 6000.4, true, "L1 quote bid/ask cached")
+    t.eq(q1 and q1.bid_vol == 5 and q1.ask_vol == 8, true, "L1 quote vols cached")
+    t.eq(q1 and q1.upper_limit == 6600.0 and q1.lower_limit == 5400.0, true, "L1 limits cached")
+
+    feed({ "OnRtnDepthMarketData", nil, {
+        InstrumentID = "IM2612", LastPrice = 6001.0,
+        BidPrice1 = 6000.8, AskPrice1 = 6001.2, BidVolume1 = 3, AskVolume1 = 4,
+    } })
+    local q2 = S.get_quote("IM2612")
+    t.eq(q1 == q2, true, "L1 quote table reused in-place across ticks")
+    t.eq(q2.last, 6001.0, "reused L1 quote updated")
+
+    local alerts = {}
+    S.on_health_alert = function (kind, detail) alerts[#alerts + 1] = { kind = kind, detail = detail } end
+    local dropped_val = 0
+    collector.ticks_dropped = function () return dropped_val end
+
+    dropped_val = 3
+    service.on_idle()
+    t.eq(#alerts, 1, "ticks_dropped alert fired")
+    t.eq(alerts[1].kind, "ticks_dropped", "alert kind ticks_dropped")
+    t.eq(alerts[1].detail.delta, 3, "alert delta 3")
+    service.on_idle()
+    t.eq(#alerts, 1, "no duplicate ticks_dropped alert when unchanged")
+
+    S.set_stall_threshold(5000)
+    local base_ts = q2.recv_ts
+    t.eq(S.check_health(base_ts + 2000), true, "healthy within stall window")
+    t.eq(S.check_health(base_ts + 6000), false, "unhealthy past stall window")
+    t.eq(#alerts, 2, "feed_stall alert fired")
+    t.eq(alerts[2].kind, "feed_stall", "alert kind feed_stall")
+    -- No spam on repeated check while still stalled
+    t.eq(S.check_health(base_ts + 9000), false, "still stalled")
+    t.eq(#alerts, 2, "feed_stall not spammed")
+
+    S.on_health_alert = nil
+    S.stop()
+end
+
 t.done()

@@ -3,14 +3,16 @@
 
 #include <stddef.h>
 
-// Per-instance CTP flow directory handle (designed for THOST_TERT_RESTART).
+// Per-instance CTP flow directory handle (paired with THOST_TERT_RESUME).
 //
-// Each acquire creates an isolated directory under:
+// Each acquire creates a fresh isolated directory under:
 //   <base>/<root>/<broker>/<user>/<pid>-<seq>/
-// held alive by an exclusive flock(2) on ".lock". Normal stop cleans up its
-// *.con files, ".lock" and leaf directory; directories left behind by crashed
-// processes are lazily reaped on subsequent acquire() calls once the kernel
-// releases their flock.
+// held alive by an exclusive flock(2) on ".lock" (so a fresh start() replays
+// today's private stream from Seq = 0 without stale .con hazards, while
+// in-process TCP reconnects resume incrementally from Private.con). Normal
+// stop cleans up its *.con files, ".lock" and leaf directory; directories left
+// behind by crashed processes are lazily reaped on subsequent acquire() calls
+// once the kernel releases their flock.
 struct ctp_flow;
 
 // Acquire an isolated flow directory for (root, broker, user).

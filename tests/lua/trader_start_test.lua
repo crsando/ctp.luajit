@@ -10,7 +10,6 @@ local uv = require "luv"
 local timers = {} -- timers made by service.set_timeout, in order
 local noop = function () end
 
-package.loaded["service.scheduler"] = { at = noop }
 package.loaded["service"] = {
     config = { server = { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "000001", pass = "p" } },
     uv = uv,
@@ -160,6 +159,118 @@ do
     t.eq(select(2, results2()), "ctp_trader_start failed", "API start failure")
     t.eq(take_calls(), "start; stop", "stopped after API start failure")
     start_result = { trader }
+end
+
+-- 6. trading_locked order gate: lock_on_connect locks order insertion on connect & reconnect
+--    while keeping queries and cancels completely unobstructed; unlock_trading checks SessionID.
+do
+    local req_log = {}
+    local req_seq = 100
+    local cancels = {}
+    local inserts = 0
+    trader.is_ready = function () return true end
+    trader.req = function (self, name, fields)
+        req_seq = req_seq + 1
+        req_log[#req_log + 1] = { id = req_seq, name = name }
+        return req_seq
+    end
+    trader.order_insert = function (self, symbol, price, volume, flag)
+        inserts = inserts + 1
+        local cur = S.status()
+        return {
+            BrokerID = "9999", InvestorID = "000001",
+            FrontID = cur.front_id or 1, SessionID = cur.session_id or 1234,
+            OrderRef = string.format("%012d", inserts), RequestID = 900 + inserts,
+        }
+    end
+    trader.order_cancel = function (self, o)
+        cancels[#cancels + 1] = o.key
+        return 990 + #cancels
+    end
+    local function pump_uv_until(cond)
+        local deadline = uv.now() + 2000
+        while not cond() and uv.now() < deadline do
+            uv.run("once")
+            uv.update_time()
+        end
+    end
+
+    local state_hist = {}
+    local last_hook_sess = nil
+    S.on_state = function (ns, ps, sess)
+        state_hist[#state_hist + 1] = ps .. "->" .. ns
+        if ns == "ready" then last_hook_sess = sess end
+    end
+
+    local _, results = spawn { lock_on_connect = true }
+    feed(unpack(CHAIN))
+    feed({ "OnRspSettlementInfoConfirm", 0, {} })
+    t.eq(results(), true, "start finishes immediately upon settlement confirm")
+    local st = S.status()
+    t.eq(st.state, "ready", "transport state is ready")
+    t.eq(st.trading_locked, true, "trading_locked is true on connect")
+    t.eq(st.lock_reason, "awaiting unlock", "lock_reason is awaiting unlock")
+    t.eq(last_hook_sess ~= nil and last_hook_sess.SessionID, 1234, "on_state receives session")
+
+    -- Order submission is blocked while locked
+    local sub_o, sub_err = S.submit("IM2612", 6000.2, 1, "0")
+    t.eq(sub_o, nil, "submit refused while trading_locked")
+    t.eq(sub_err:find("trading locked", 1, true) ~= nil, true, "submit error reports trading locked")
+    local nuke_r, nuke_err = S.nuke()
+    t.eq(nuke_r, nil, "nuke refused while trading_locked")
+    t.eq(nuke_err:find("trading locked", 1, true) ~= nil, true, "nuke error reports trading locked")
+
+    -- Queries work unobstructed while trading_locked!
+    local acct_res
+    local qco = coroutine.create(function () acct_res = S.query_account() end)
+    assert(coroutine.resume(qco))
+    pump_uv_until(function () return #req_log >= 1 end)
+    t.eq(req_log[1].name, "QryTradingAccount", "query sent while trading_locked")
+    inbox[#inbox + 1] = { func_name = "OnRspQryTradingAccount", req_id = req_log[1].id, is_last = true,
+        field = { Balance = 5000000 } }
+    service.on_idle()
+    t.eq(acct_res and acct_res.Balance, 5000000, "query succeeds while trading_locked")
+
+    -- Wrong / nil SessionID refuses unlock
+    local u_ok, u_err = S.unlock_trading(nil)
+    t.eq(u_ok, nil, "unlock_trading(nil) refused")
+    t.eq(u_err:find("session_id mismatch", 1, true) ~= nil, true, "nil session_id error")
+    u_ok, u_err = S.unlock_trading(9999)
+    t.eq(u_ok, nil, "unlock_trading(wrong) refused")
+    t.eq(S.status().trading_locked, true, "still locked after wrong session_id")
+
+    -- Matching SessionID unlocks trading
+    t.eq(S.unlock_trading(1234), true, "unlock_trading(1234) succeeds")
+    t.eq(S.status().trading_locked, false, "trading_locked cleared")
+    local live_order = S.submit("IM2612", 6000.2, 1, "0")
+    t.eq(live_order ~= nil, true, "submit succeeds once unlocked")
+
+    -- Manual lock_trading blocks new submits, but S.cancel on live working order STILL works!
+    t.eq(S.lock_trading("risk_circuit_breaker"), true, "manual lock_trading")
+    t.eq(S.status().trading_locked, true, "locked by risk_circuit_breaker")
+    t.eq(S.status().lock_reason, "risk_circuit_breaker", "custom lock reason")
+    t.eq(select(1, S.submit("IM2612", 6000.2, 1, "0")), nil, "submit blocked by manual lock")
+    local c_rc = S.cancel(live_order)
+    t.eq(type(c_rc) == "number" and c_rc > 0, true, "cancel ALWAYS allowed even while trading_locked")
+    t.eq(#cancels, 1, "cancel sent to trader")
+
+    -- Disconnect & reconnect under new SessionID=5678 re-locks and rejects stale SessionID=1234
+    t.eq(S.unlock_trading(1234), true, "unlock before disconnect")
+    feed({ "OnFrontDisconnected", 0x1001 })
+    t.eq(S.status().trading_locked, true, "disconnect immediately locks trading")
+    t.eq(S.status().lock_reason, "disconnected", "lock_reason is disconnected")
+
+    feed(CHAIN[1], CHAIN[2],
+        { "OnRspUserLogin", 0, { FrontID = 1, SessionID = 5678, TradingDay = "20261028", UserID = "000001" } },
+        { "OnRspSettlementInfoConfirm", 0, {} })
+    t.eq(S.status().state, "ready", "ready on new session 5678")
+    t.eq(S.status().trading_locked, true, "still locked on new session 5678 awaiting reconciliation")
+    t.eq(select(1, S.unlock_trading(1234)), nil, "stale session 1234 cannot unlock session 5678")
+    t.eq(S.unlock_trading(5678), true, "new session 5678 unlocks trading")
+    t.eq(#state_hist > 0, true, "on_state hook observed transitions")
+
+    S.on_state = nil
+    S.stop()
 end
 
 t.done()

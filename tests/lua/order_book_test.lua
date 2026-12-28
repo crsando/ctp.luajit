@@ -573,4 +573,90 @@ do
     t.eq(b:get(o2.key), nil, "old order wiped after settling")
 end
 
+-- 18. trading_day in make_trade_key and silent hydrate_from_query
+do
+    t.eq(order_book.make_trade_key("CFFEX", "T1", BUY), "CFFEX:T1:" .. BUY, "3-arg make_trade_key")
+    t.eq(order_book.make_trade_key("CFFEX", "T1", BUY, "20261104"), "20261104:CFFEX:T1:" .. BUY, "4-arg make_trade_key with day")
+
+    local b = new_book()
+    local stats = b:hydrate_from_query(
+        {
+            {
+                FrontID = 1, SessionID = 90, OrderRef = "000000000001",
+                ExchangeID = "CFFEX", OrderSysID = "   101",
+                InstrumentID = "IM2612", Direction = BUY, CombOffsetFlag = "0",
+                LimitPrice = 6000.2, VolumeTotalOriginal = 2, VolumeTraded = 2,
+                OrderStatus = string.byte("0"), OrderSubmitStatus = string.byte("3"),
+            },
+            {
+                FrontID = 1, SessionID = 90, OrderRef = "000000000002",
+                ExchangeID = "CFFEX", OrderSysID = "   102",
+                InstrumentID = "IM2612", Direction = SELL, CombOffsetFlag = "1",
+                LimitPrice = 6010.0, VolumeTotalOriginal = 1, VolumeTraded = 0,
+                OrderStatus = string.byte("3"), OrderSubmitStatus = string.byte("3"),
+            },
+        },
+        {
+            {
+                TradingDay = "20261104", ExchangeID = "CFFEX", TradeID = "TR1",
+                OrderSysID = "   101", Direction = BUY, Volume = 2, Price = 6000.2,
+            },
+            {
+                TradingDay = "20261104", ExchangeID = "CFFEX", TradeID = "TR1",
+                OrderSysID = "   101", Direction = BUY, Volume = 2, Price = 6000.2,
+            },
+        }
+    )
+    t.eq(stats.orders, 2, "hydrate count orders")
+    t.eq(stats.trades, 1, "hydrate count unique trades")
+    t.eq(stats.duplicates, 1, "hydrate count dup trades")
+    t.eq(#b:drain_actions(), 0, "hydrate emits zero live actions")
+
+    local o1 = b:get(order_book.make_key(1, 90, "1"))
+    local o2 = b:get(order_book.make_key(1, 90, "2"))
+    t.eq(o1 and o1.state, "filled", "hydrated filled order")
+    t.eq(o1 and o1.terminal, true, "hydrated filled terminal")
+    t.eq(o1 and o1.settled, true, "hydrated settled silently")
+    t.eq(o1 and o1.volume_traded_by_trades, 2, "hydrated trade volume")
+    t.eq(o2 and o2.state, "working", "hydrated working order")
+    t.eq(o2 and o2.terminal, false, "hydrated working non-terminal")
+    t.eq(b:active_count(), 1, "hydrated active count")
+
+    -- Duplicate live OnRtnTrade after hydration is ignored; different TradingDay is distinct
+    local _, _, dup = b:on_rtn_trade {
+        TradingDay = "20261104", ExchangeID = "CFFEX", TradeID = "TR1",
+        OrderSysID = "   101", Direction = BUY, Volume = 2, Price = 6000.2,
+    }
+    t.eq(dup, true, "live duplicate after hydrate ignored")
+    local _, _, dup_next_day = b:on_rtn_trade {
+        TradingDay = "20261105", ExchangeID = "CFFEX", TradeID = "TR1",
+        OrderSysID = "   102", Direction = BUY, Volume = 1, Price = 6005.0,
+    }
+    t.eq(dup_next_day, false, "same TradeID on different TradingDay is not duplicate")
+
+    -- Pre-existing unsettled local order reaching terminal via hydrate_from_query
+    -- disarms its timer and settles instead of getting stuck with terminal=true, settled=false
+    local local_o = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000040",
+        symbol = "IM2612", direction = BUY, offset = "0", price = 6000, volume = 1,
+        timeout = 5000,
+    }
+    b:mark_submitted(local_o.key, 40)
+    b:drain_actions()
+    b:hydrate_from_query({
+        {
+            FrontID = 1, SessionID = 100, OrderRef = "000000000040",
+            ExchangeID = "CFFEX", OrderSysID = "   140",
+            InstrumentID = "IM2612", Direction = BUY, CombOffsetFlag = "0",
+            LimitPrice = 6000, VolumeTotalOriginal = 1, VolumeTraded = 1,
+            OrderStatus = string.byte("0"), OrderSubmitStatus = string.byte("3"),
+        },
+    }, nil)
+    local ha = b:drain_actions()
+    t.eq(#ha, 2, "hydrate settles pre-existing local unsettled order")
+    t.eq(ha[1].type, "clear_timer", "clears local order timer")
+    t.eq(ha[2].type, "settle", "emits settle for local order")
+    t.eq(ha[2].result, "filled", "settle result is filled")
+end
+
 t.done()

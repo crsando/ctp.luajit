@@ -19,6 +19,14 @@ ctp_trader_t * ctp_trader_new() {
         free(t);
         return NULL;
     }
+    uv_mutex_t * lock = (uv_mutex_t *)malloc(sizeof(uv_mutex_t));
+    if (lock == NULL || uv_mutex_init(lock) != 0) {
+        free(lock);
+        msgq_delete(t->mq);
+        free(t);
+        return NULL;
+    }
+    t->_lock = lock;
     return t;
 }
 
@@ -87,4 +95,40 @@ int ctp_trader_drain(ctp_trader_t * t) {
         n++;
     }
     return n;
+}
+
+int ctp_trader_state(const ctp_trader_t * t) {
+    if (t == NULL)
+        return CTPC_TRADER_DISCONNECTED;
+    return __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+}
+
+void ctp_trader_set_password(ctp_trader_t * t, const char * password) {
+    if (t == NULL)
+        return;
+    uv_mutex_t * lock = (uv_mutex_t *)t->_lock;
+    if (lock != NULL)
+        uv_mutex_lock(lock);
+    if (password == NULL) {
+        t->password[0] = '\0';
+    } else {
+        snprintf(t->password, sizeof(t->password), "%s", password);
+    }
+    if (lock != NULL)
+        uv_mutex_unlock(lock);
+}
+
+void ctp_trader_get_password(ctp_trader_t * t, char * dst, size_t dst_size) {
+    if (dst == NULL || dst_size == 0)
+        return;
+    if (t == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    uv_mutex_t * lock = (uv_mutex_t *)t->_lock;
+    if (lock != NULL)
+        uv_mutex_lock(lock);
+    snprintf(dst, dst_size, "%s", t->password);
+    if (lock != NULL)
+        uv_mutex_unlock(lock);
 }

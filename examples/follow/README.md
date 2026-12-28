@@ -17,7 +17,7 @@ entry.lua                          根 service（service.root）：参数校验�
 | 文件 | 作用 |
 | --- | --- |
 | [`entry.lua`](entry.lua) | 入口脚本兼根 service，接收 `<profile_a> <profile_b>`，串行执行每笔跟单并处理 `SIGINT`/`SIGTERM` 优雅退出 |
-| [`source.lua`](source.lua) | A 端只读监听服务：登录时跳过 `RESTART` 重放的当日历史成交，启动时再通过 `QryTrade` 补齐去重基线，之后每笔新成交实时转发 |
+| [`source.lua`](source.lua) | A 端只读监听服务：首次登录时跳过私有流从 `Seq = 0` 重放的当日历史成交，并通过 `QryTrade` 补齐去重基线，之后每笔新成交实时转发 |
 | [`follower.lua`](follower.lua) | B 端执行服务：缓存合约交易所信息，查询 B 持仓后通过 `ctp.order_rules.close_plan` 计算开平腿，逐腿下 `AnyPrice + IOC` 市价单并等待终态 |
 | [`follow_rules.lua`](follow_rules.lua) | 纯函数规则：成交解析、去重/基线状态机、市价单字段构造、参数解析与同账号防环检查 |
 | [`follow_rules_test.lua`](follow_rules_test.lua) | 离线单元测试，`make test-lua` 会自动运行 |
@@ -48,7 +48,7 @@ luajit examples/follow/entry.lua <profile_a> <profile_b> --close-today-first --t
 ## 行为与边界说明
 
 1. **只响应成交，不响应撤单/挂单**：仅监听 A 的 `OnRtnTrade`，分笔成交按每笔实际成交手数依次跟单。
-2. **跳过启动前当日历史成交**：`libctpc` 默认 `SubscribePrivateTopic(THOST_TERT_RESTART)`，登录会重放当日历史成交。程序启动时先将登录期间重放的成交以及 `QryTrade` 返回的当日已有成交全部记入去重表，再进入实时转发状态；同交易日断线重连也不会重复跟单；跨交易日登录时自动重置去重表。
+2. **跳过启动前当日历史成交**：`libctpc` 固定 `SubscribePrivateTopic(THOST_TERT_RESUME)` 并为每次 `start()` 分配全新 flow 目录，首次登录会从 `Seq = 0` 重放当日历史成交（运行期断线重连则按断点增量续传）。程序启动时先将登录期间重放的成交以及 `QryTrade` 返回的当日已有成交全部记入去重表，再进入实时转发状态；同交易日断线重连不会重复跟单；跨交易日登录时自动重置去重表。
 3. **开平标志按 B 净持仓决定**：复用 `ctp.order_rules.close_plan`，优先平掉 B 的反向可平持仓，剩余手数开仓；上期所/能源中心自动区分平昨（`CloseYesterday`）和平今（`CloseToday`）。
 4. **串行执行防持仓竞态**：根 service 使用 FIFO 队列逐笔调用 B，确保上一笔跟单进入终态后再为下一笔查询 B 的最新持仓。
 5. **安全保护**：

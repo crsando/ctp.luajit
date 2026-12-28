@@ -55,3 +55,9 @@ int ctp_md_drain(ctp_md_t * md) {
 long long ctp_md_ticks_dropped(ctp_md_t * md) {
     return msgq_dropped(md->mq);
 }
+
+int ctp_md_state(const ctp_md_t * md) {
+    if (md == NULL)
+        return CTPC_MD_DISCONNECTED;
+    return __atomic_load_n(&md->state, __ATOMIC_ACQUIRE);
+}

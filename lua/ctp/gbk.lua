@@ -25,7 +25,8 @@ for _, decl in ipairs {
     pcall(ffi.cdef, decl)
 end
 
-local ICONV_FAILED = ffi.cast("size_t", -1)
+-- Cast from an integer cdata to preserve (size_t)-1 on all LuaJIT builds.
+local ICONV_FAILED = ffi.cast("size_t", -1LL)
 local EINVAL = 22 -- the same on Linux and macOS
 
 local lib, cd, open_error

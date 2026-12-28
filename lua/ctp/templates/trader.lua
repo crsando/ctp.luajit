@@ -6,13 +6,19 @@
 --   S.stop()
 --   S.status()                 状态、会话、重连次数、最近一次错误
 --   S.query_account() ...      查询，发送间隔至少 50ms
+--   S.submit(...)              非阻塞下单（不查持仓/盘口、不 yield 等终态），返回 order 或 nil, err
 --   S.trade(...)               下单并等待终态（filled/canceled/rejected/failed/stopped）
 --   S.cancel(key_or_order)     撤单（返回 req_id 或 nil, err）
 --   S.orders() / S.order(key)  查询当日订单簿
 --   S.place(side, symbol, n)   按净持仓下单：先平反向持仓再开仓，对手价让价，按交易所拆平今平昨
 --   S.nuke()                   平掉全部持仓，规则同 place
+--   S.lock_trading(reason)     锁定新报单（查询与撤单不受影响）
+--   S.unlock_trading(sess_id)  校验当前 SessionID 后解锁报单
+--   S.on_order / S.on_trade / S.on_state  可选流式事件钩子
 --
--- config.query_only = true 时 trade / cancel / place / nuke 直接返回错误，不发任何报单（默认 false；place 的 dry_run 不受影响）。
+-- config.query_only = true 时 submit / trade / cancel / place / nuke 直接返回错误，不发任何报单（默认 false；place 的 dry_run 不受影响）。
+-- config.lock_on_connect = true（或 S.start{ lock_on_connect = true }）时，启动及每次断线/重连自动置 trading_locked = true，
+-- 仅拦截新报单（submit / trade / place / nuke），查询与撤单始终畅通；上层服务完成对账后调用 S.unlock_trading(session_id) 放行。
 --
 -- 启动成功之后的断线由 CTP 自动重连、libctpc 自动重走登录链路；断线时正在
 -- 执行的查询立即失败，排队中的查询等重新就绪后再发。
@@ -24,7 +30,6 @@ local order_book = require "ctp.order_book"
 
 -- local service = require "lservice3" .input(...)
 local service = require "service"
-local scheduler = require "service.scheduler"
 local uv = service.uv
 local config = service.config; do 
         assert(config.server, "no config.server")
@@ -33,6 +38,7 @@ local config = service.config; do
 
 -- query only: 只允许 query，trade / nuke 直接返回错误，不发任何报单；默认 false
 local QUERY_ONLY = config.query_only == true
+local LOCK_ON_CONNECT = config.lock_on_connect == true
 
 -- S.place / S.nuke 的默认值
 local DEFAULT_SLIP_TICKS = 2
@@ -41,8 +47,11 @@ local DEFAULT_TIMEOUT_MS = 5000
 local function slice(t, k)
     if not t then return nil end
     local o = {}
-    for i, e in ipairs(t) do 
-        o[i] = e[k]
+    for i = 1, #t do
+        local v = t[i][k]
+        if v ~= nil then
+            o[#o + 1] = v
+        end
     end
     return o
 end
@@ -69,20 +78,108 @@ local DEFAULT_START_TIMEOUT_MS = 10000
 local status = {
     state = "stopped",
     since = os.time(),
-    reconnects = 0,  -- 启动成功后重新就绪的次数
+    reconnects = 0,   -- 启动成功后重新就绪的次数
     last_error = nil,
-    session = nil,   -- 最近一次登录：FrontID / SessionID / TradingDay / UserID / MaxOrderRef
+    session = nil,    -- 最近一次登录：FrontID / SessionID / TradingDay / UserID / MaxOrderRef
+    lock_on_connect = LOCK_ON_CONNECT,
+    trading_locked = LOCK_ON_CONNECT,
+    lock_reason = LOCK_ON_CONNECT and "awaiting unlock" or nil,
 }
+
+-- 可选事件回调钩子（由使用者赋值覆盖）
+S.on_order = nil -- function(order, event_kind)
+S.on_trade = nil -- function(order, trade_field)
+S.on_state = nil -- function(new_state, prev_state, session)
+
+local function apply_connect_lock(reason)
+    if status.lock_on_connect then
+        status.trading_locked = true
+        status.lock_reason = reason or "awaiting unlock"
+    end
+end
+
+local function emit_hook(name, ...)
+    local fn = S[name]
+    if type(fn) ~= "function" then return true end
+    local ok, res, err = pcall(fn, ...)
+    if not ok then
+        service.log.error("trader | %s hook failed: %s", name, tostring(res))
+        return false, tostring(res)
+    end
+    return res, err
+end
 
 -- 合约的交易所和最小变动价位，当天不变，跨交易日登录时清空
 local instruments = {}
+local book = order_book.new()
+S._book = book -- expose (tests)
+
+-- 记录每张订单表是否已向外触发过终态 S.on_order，保证单笔订单终态至多通知一次
+local terminal_emitted = setmetatable({}, { __mode = "k" })
+
+local function emit_order_hook(o, kind)
+    if not o then return end
+    if o.terminal then
+        if terminal_emitted[o] then return end
+        terminal_emitted[o] = true
+    end
+    emit_hook("on_order", o, kind)
+end
 
 --
 -- warp query request/response
 -- hard rule: one query at a time, a queue is used to ensure this
 --
 local QUERY_INTERVAL_NS = 50 * 1000000
+local QUERY_TIMEOUT_MS = tonumber(config.query_timeout_ms) or 10000
+local QUERY_QUEUE_TIMEOUT_MS = tonumber(config.query_queue_timeout_ms) or 60000
+local QUERY_RATE_RETRY_MS = tonumber(config.query_rate_retry_ms)
 local QUERY_NOT_READY = 90
+
+-- CTP SDK's TSS_QUERY flow limiter (-3, CTPC_E_RATE) buckets requests by whole
+-- wall-clock time(NULL) seconds. Schedule the retry right past the next whole
+-- second (+10ms safety margin for coarse clocks), clamped to [50ms, 1010ms].
+local function rate_retry_delay_ns()
+    if QUERY_RATE_RETRY_MS and QUERY_RATE_RETRY_MS > 0 then
+        return QUERY_RATE_RETRY_MS * 1000000
+    end
+    if uv and type(uv.gettimeofday) == "function" then
+        local _, usec = uv.gettimeofday()
+        if type(usec) == "number" and usec >= 0 and usec < 1000000 then
+            local ms = 1000 - math.floor(usec / 1000) + 10
+            if ms < 50 then
+                ms = 50
+            elseif ms > 1010 then
+                ms = 1010
+            end
+            return ms * 1000000
+        end
+    end
+    return QUERY_INTERVAL_NS
+end
+
+local function clear_query_timer(entity)
+    local tm = entity.timer
+    if tm then
+        entity.timer = nil
+        tm:stop()
+        tm:close()
+    end
+end
+
+local function arm_query_timer(q_self, entity, phase, ms)
+    if entity.done or entity.timer_phase == phase then return end
+    clear_query_timer(entity)
+    entity.timer_phase = phase
+    local tm
+    tm = service.set_timeout(ms, function()
+        if entity.timer == tm then
+            entity.timer = nil
+        end
+        q_self:finish(entity, "timedout")
+    end)
+    entity.timer = tm
+end
 
 local query = {
     start_index = 1,
@@ -93,7 +190,6 @@ local query = {
     next_send_ns = 0,
     
     reorder = function(self)
-            local s, e = self.start_index, self.last_index
             local n = self.last_index - self.start_index + 1
 
             local i = 1 
@@ -129,6 +225,9 @@ local query = {
                     name = name,
                     fields = fields,
                     cache = {},
+                    retrying = false,
+                    timer = nil,
+                    timer_phase = nil,
                     done = false,
                 }
 
@@ -141,10 +240,10 @@ local query = {
 
             self:process()
 
-            -- request 的硬性约束：一个request最多接受等待10秒，否则强制结束，避免让一个session一直挂在那里
-            scheduler:at(os.time() + 10, function()
-                    self:finish(entity, "timedout")
-                end)
+            -- 若当前在排队或断线等待，挂排队兜底超时；排至队头进入就绪发送时切换为 10 秒执行超时
+            if not entity.done and entity.timer_phase == nil then
+                arm_query_timer(self, entity, "queue", QUERY_QUEUE_TIMEOUT_MS)
+            end
 
             --
             -- 正常来说，这里是由 query:finish() 完成 resume
@@ -155,12 +254,7 @@ local query = {
                 return err, nil
             end
 
-            -- 正常返回值的处理
-
-            --
-            -- 现在的策略是：把rst进行一些处理后再返回
-            -- 由于rst这里其实是包含了各种rsp_info, req_id之类的东西的，所以我们需要去除，只保留field
-            --
+            -- 正常返回值的处理：只保留非空 field
             local body = slice(rst, "field")
 
             -- 需要自己决定是否只取第一个返回结果
@@ -173,6 +267,7 @@ local query = {
     finish = function(self, entity, err, rst)
             if entity.done then return end
             entity.done = true
+            clear_query_timer(entity)
             if self:first() == entity then
                 self:dequeue()
                 self:process()
@@ -180,15 +275,19 @@ local query = {
             service.resume_session(entity.session, err, rst)
         end,
 
-    -- 断线：正在等回报的请求不会再有回报，立即失败；还没发出的留在队列里
+    -- 断线：正在等回报或流控重试中的请求不会再有当次结果，立即失败；还没发出的留在队列里
     abort_inflight = function(self, err)
             local q = self:first()
-            if q and (q.req_id or q.retrying) and not q.done then
-                self:finish(q, err)
+            if q and not q.done then
+                if q.req_id or q.retrying then
+                    self:finish(q, err)
+                elseif q.timer_phase == "exec" then
+                    arm_query_timer(self, q, "queue", QUERY_QUEUE_TIMEOUT_MS)
+                end
             end
         end,
 
-    -- 停止：中止队头及全部排队中的查询，避免挂起等待 10 秒超时
+    -- 停止：中止队头及全部排队中的查询，避免挂起等待超时
     abort_all = function(self, err)
             local q = self:first()
             while q do
@@ -238,23 +337,42 @@ local query = {
                 self:dequeue()
                 q = self:first()
             end
-            if not q or q.req_id or self.timer:is_active() then return end
+            if not q or q.req_id then return end
             if status.state ~= "ready" or not trader:is_ready() then return end
+
+            -- 升至队头且连接已就绪：开始计算该请求的 10 秒执行预算
+            arm_query_timer(self, q, "exec", QUERY_TIMEOUT_MS)
+            if self.timer:is_active() then return end
 
             local delay_ms = math.max(0, math.ceil((self.next_send_ns - uv.hrtime()) / 1000000))
             self.timer:start(delay_ms, 0, function()
+                self.timer:stop()
                 -- The head may have timed out or the connection may have changed.
-                if self:first() ~= q or uv.hrtime() < self.next_send_ns then
+                if self:first() ~= q or q.done or uv.hrtime() < self.next_send_ns then
                     return self:process()
                 end
                 if status.state ~= "ready" or not trader:is_ready() then return end
                 local ok, rc, err = pcall(trader.req, trader, q.name, q.fields)
-                self.next_send_ns = uv.hrtime() + QUERY_INTERVAL_NS
                 if not ok then
+                    self.next_send_ns = uv.hrtime() + QUERY_INTERVAL_NS
                     self:finish(q, rc)
+                elseif rc == ctp.CTPC_E_RATE then
+                    local wait_ns = rate_retry_delay_ns()
+                    service.log.debug("trader | %s CTPC_E_RATE (-3), retry in %dms",
+                        q.name, math.ceil(wait_ns / 1000000))
+                    q.retrying = true
+                    self.next_send_ns = uv.hrtime() + wait_ns
+                    self:process()
+                elseif rc == ctp.CTPC_E_PENDING then
+                    service.log.debug("trader | %s CTPC_E_PENDING (-2), retry in 50ms", q.name)
+                    q.retrying = true
+                    self.next_send_ns = uv.hrtime() + QUERY_INTERVAL_NS
+                    self:process()
                 elseif rc < 0 then
-                    self:finish(q, err)
+                    self.next_send_ns = uv.hrtime() + QUERY_INTERVAL_NS
+                    self:finish(q, err or ctp.strerror(rc))
                 else
+                    self.next_send_ns = uv.hrtime() + QUERY_INTERVAL_NS
                     q.req_id = rc
                 end
             end)
@@ -303,9 +421,11 @@ local query = {
 --
 local function set_state(state)
     if status.state ~= state then
-        service.log.debug("trader | state %s -> %s", status.state, state)
+        local prev = status.state
+        service.log.debug("trader | state %s -> %s", prev, state)
         status.state = state
         status.since = os.time()
+        emit_hook("on_state", state, prev, status.session)
     end
 end
 
@@ -332,7 +452,7 @@ local function stop_trader()
     end
     trader:stop()
     query:abort_all("stopped")
-    S._book:on_stop("stopped")
+    book:on_stop("stopped")
     run_actions()
 end
 
@@ -386,8 +506,10 @@ function R.OnRspUserLogin(rsp)
         UserID = f.UserID,
         MaxOrderRef = f.MaxOrderRef,
     }
-    if S._book:on_login(f.FrontID, f.SessionID, f.TradingDay) then
+    apply_connect_lock("awaiting unlock")
+    if book:on_login(f.FrontID, f.SessionID, f.TradingDay) then
         instruments = {}
+        terminal_emitted = setmetatable({}, { __mode = "k" })
         run_actions()
         service.log.info("trader | new trading day %s, order book reset", f.TradingDay)
     end
@@ -403,10 +525,10 @@ function R.OnRspSettlementInfoConfirm(rsp)
     end
     if status.state == "disconnected" then
         status.reconnects = status.reconnects + 1
-        service.log.info("trader | ready again (reconnect #%d), SessionID %s",
+        service.log.info("trader | settled again (reconnect #%d), SessionID %s",
             status.reconnects, status.session and status.session.SessionID)
     else
-        service.log.info("trader | ready")
+        service.log.info("trader | settled")
     end
     set_state("ready")
     query:process()
@@ -419,6 +541,7 @@ function R.OnFrontDisconnected(rsp)
     local err = rsp_error(rsp) or "disconnected"
     status.last_error = err
     if pending_start then pending_start.last_error = err end
+    apply_connect_lock("disconnected")
     -- 启动中的断线不算失败：CTP 会重连，直到 start 超时
     if status.state == "ready" then
         service.log.warn("trader | %s, waiting for CTP to reconnect", err)
@@ -433,9 +556,13 @@ function R.OnFrontDisconnected(rsp)
 end
 
 -- opts.timeout: 等待就绪的毫秒数，默认 10000
+-- opts.lock_on_connect: 启动及断线重连后是否自动锁定新报单（默认沿用 config.lock_on_connect）
 function S.start(opts)
+    if opts and opts.lock_on_connect ~= nil then
+        status.lock_on_connect = opts.lock_on_connect == true
+    end
     if status.state == "ready" or status.state == "disconnected" then
-        return true -- 已经在运行；断线时由 CTP 重连
+        return true -- 已经在运行；断线时由 CTP 自动重连
     end
     if status.state == "starting" then
         return nil, "already starting"
@@ -446,6 +573,7 @@ function S.start(opts)
     status.last_error = nil
     status.reconnects = 0
     status.session = nil
+    apply_connect_lock("awaiting unlock")
 
     local ok, err = trader:start()
     if not ok then
@@ -475,6 +603,27 @@ function S.stop()
     return true
 end
 
+-- 主动锁定新报单（风控熔断或对账前冻结；不影响查询与撤单）
+function S.lock_trading(reason)
+    status.trading_locked = true
+    status.lock_reason = (type(reason) == "string" and reason ~= "") and reason or "locked"
+    return true
+end
+
+-- 校验当前会话 SessionID 后解锁报单（防止旧会话对账结果误解锁重连后的新会话）
+function S.unlock_trading(session_id)
+    if status.state ~= "ready" or not status.session then
+        return nil, "trader not ready (" .. tostring(status.state) .. ")"
+    end
+    if session_id == nil or session_id ~= status.session.SessionID then
+        return nil, string.format("session_id mismatch (expected %s, got %s)",
+            tostring(status.session.SessionID), tostring(session_id))
+    end
+    status.trading_locked = false
+    status.lock_reason = nil
+    return true
+end
+
 function S.status()
     local session = status.session
     return {
@@ -487,6 +636,9 @@ function S.status()
         session_id = session and session.SessionID,
         trading_day = session and session.TradingDay,
         user_id = session and session.UserID,
+        lock_on_connect = status.lock_on_connect,
+        trading_locked = status.trading_locked,
+        lock_reason = status.lock_reason,
     }
 end
 
@@ -527,6 +679,15 @@ function S.query_instrument_margin_rate(symbol)
     if rst and rst[1] then 
         return rst[1]
     else 
+        return nil, err
+    end
+end
+
+function S.query_instrument_commission_rate(symbol)
+    local err, rst = query:request("QryInstrumentCommissionRate", { InstrumentID = symbol })
+    if rst and rst[1] then
+        return rst[1]
+    else
         return nil, err
     end
 end
@@ -576,12 +737,33 @@ function S.query_depth_market_data(symbol)
     return nil, (err and err ~= 0) and err or "no market data"
 end
 
+local function hydrate_book(orders, trades, kind)
+    local active_before = {}
+    for _, o in pairs(book.orders) do
+        if not o.terminal then
+            active_before[o] = true
+        end
+    end
+    book:hydrate_from_query(orders, trades)
+    run_actions()
+    for _, o in pairs(book.orders) do
+        if o.terminal and not terminal_emitted[o] then
+            if active_before[o] then
+                emit_order_hook(o, kind)
+            else
+                terminal_emitted[o] = true
+            end
+        end
+    end
+end
+
 -- 当日成交（CTP 只返回当前交易日的成交），可选按合约过滤；没有成交时返回空表
 function S.query_trade(symbol)
     local err, rst = query:request("QryTrade", symbol and { InstrumentID = symbol } or nil)
     if not rst then
         return nil, err
     end
+    hydrate_book(nil, rst, "QryTrade")
     return rst
 end
 
@@ -591,6 +773,7 @@ function S.query_order(symbol)
     if not rst then
         return nil, err
     end
+    hydrate_book(rst, nil, "QryOrder")
     return rst
 end
 
@@ -601,9 +784,7 @@ end
 -- ctp.order_book（纯 Lua，可离线测试）中决策；这里只是一个极薄的动作执行器，
 -- 负责把状态机吐出的动作落地到 libuv 定时器、trader:order_cancel 和 on_settle 回调。
 --
-local book = order_book.new()
 local order_timers = {} -- order.key -> uv timer handle
-S._book = book -- expose (tests)
 
 local function clear_order_timer(key)
     local tm = order_timers[key]
@@ -758,12 +939,35 @@ local function parse_trade_opts(opts)
         end
         out.on_settle = opts.on_settle
     end
+    if opts.tif ~= nil then
+        if opts.tif ~= "GFD" and opts.tif ~= "IOC" and opts.tif ~= "FAK" and opts.tif ~= "FOK" then
+            return nil, "tif must be GFD, IOC, FAK or FOK"
+        end
+        out.tif = opts.tif
+    end
+    if opts.exchange_id ~= nil then
+        if type(opts.exchange_id) ~= "string" or opts.exchange_id == "" then
+            return nil, "exchange_id must be a non-empty string"
+        end
+        out.exchange_id = opts.exchange_id
+    end
+    if opts.hedge_flag ~= nil then
+        out.hedge_flag = opts.hedge_flag
+    end
+    if opts.min_volume ~= nil then
+        local v = tonumber(opts.min_volume)
+        if not is_finite_number(v) or v < 1 or v % 1 ~= 0 then
+            return nil, "min_volume must be a positive integer"
+        end
+        out.min_volume = v
+    end
     return out, nil
 end
 
 local order = {
     -- 发出一笔报单并登记到统一订单状态机，不等待；参数错误、发不出去或未就绪时返回 nil, err。
-    -- opts 可选：timeout, cancel_timeout, cancel_retry_ms, max_cancel_retries, on_settle
+    -- opts 可选：timeout, cancel_timeout, cancel_retry_ms, max_cancel_retries, on_settle,
+    --           tif, exchange_id, hedge_flag, min_volume
     insert = function (self, symbol, price, volume, flag, opts)
         local arg_err = validate_order_args(symbol, price, volume, flag)
         if arg_err then
@@ -780,7 +984,22 @@ local order = {
             service.log.warn("trader | order insert %s refused: %s", tostring(symbol), err)
             return nil, err
         end
-        local ok, id, err = pcall(trader.order_insert, trader, symbol, price, volume, flag)
+        if status.trading_locked then
+            local err = "trading locked (" .. tostring(status.lock_reason or "locked") .. ")"
+            service.log.warn("trader | order insert %s refused: %s", tostring(symbol), err)
+            return nil, err
+        end
+        local insert_opts = nil
+        if parsed_opts.tif ~= nil or parsed_opts.exchange_id ~= nil
+            or parsed_opts.hedge_flag ~= nil or parsed_opts.min_volume ~= nil then
+            insert_opts = {
+                tif = parsed_opts.tif,
+                exchange_id = parsed_opts.exchange_id,
+                hedge_flag = parsed_opts.hedge_flag,
+                min_volume = parsed_opts.min_volume,
+            }
+        end
+        local ok, id, err = pcall(trader.order_insert, trader, symbol, price, volume, flag, insert_opts)
         if not ok then
             local msg = tostring(id)
             service.log.warn("trader | order insert %s error: %s", tostring(symbol), msg)
@@ -855,9 +1074,13 @@ local order = {
                 cancel_timeout = args.cancel_timeout,
                 cancel_retry_ms = args.cancel_retry_ms,
                 max_cancel_retries = args.max_cancel_retries,
+                tif = args.tif,
+                exchange_id = args.exchange_id,
+                hedge_flag = args.hedge_flag,
+                min_volume = args.min_volume,
             }
-        elseif n_args == 4 then
-            symbol, price, volume, flag = ...
+        elseif n_args == 4 or n_args == 5 then
+            symbol, price, volume, flag, raw_opts = ...
         else
             return "failed", { state = "failed", terminal = true, reason = "invalid args" }
         end
@@ -899,27 +1122,34 @@ local order = {
 S._order = order -- expose (tests)
 
 function R.OnRtnOrder(rsp)
-    book:on_rtn_order(rsp.field)
+    local o = book:on_rtn_order(rsp.field)
     run_actions()
+    emit_order_hook(o, "OnRtnOrder")
 end
 
 function R.OnRtnTrade(rsp)
-    local _, _, dup = book:on_rtn_trade(rsp.field)
+    local o, became, dup = book:on_rtn_trade(rsp.field)
     if dup then
         service.log.debug("trader | duplicate trade ignored")
         return
     end
     run_actions()
+    emit_hook("on_trade", o, rsp.field)
+    if became then
+        emit_order_hook(o, "OnRtnTrade")
+    end
 end
 
 function R.OnRspOrderInsert(rsp)
-    book:on_rsp_order_insert(rsp.field, rsp.rsp_info, rsp.req_id)
+    local o = book:on_rsp_order_insert(rsp.field, rsp.rsp_info, rsp.req_id)
     run_actions()
+    emit_order_hook(o, "OnRspOrderInsert")
 end
 
 function R.OnErrRtnOrderInsert(rsp)
-    book:on_err_rtn_order_insert(rsp.field, rsp.rsp_info)
+    local o = book:on_err_rtn_order_insert(rsp.field, rsp.rsp_info)
     run_actions()
+    emit_order_hook(o, "OnErrRtnOrderInsert")
 end
 
 local function handle_action_error(fn, rsp)
@@ -928,6 +1158,7 @@ local function handle_action_error(fn, rsp)
         service.log.warn("trader | %s for %s: %s", fn, o and o.key or "?", tostring(reason))
     end
     run_actions()
+    emit_order_hook(o, fn)
 end
 
 function R.OnRspOrderAction(rsp)
@@ -1035,7 +1266,8 @@ local function plan(side, symbol, volume, opts, positions)
     md, err = S.query_depth_market_data(symbol)
     if not md then return nil, "query_depth_market_data: " .. tostring(err) end
     local price
-    price, err = rules.aggressive_price(md, inst.PriceTick, side, opts.slip_ticks or DEFAULT_SLIP_TICKS)
+    price, err = rules.aggressive_price(md, inst.PriceTick, side, opts.slip_ticks or DEFAULT_SLIP_TICKS,
+        opts.allow_last_fallback and { allow_last_fallback = true } or nil)
     if not price then return nil, err .. " for " .. symbol end
     return {
         side = side, symbol = symbol, volume = volume, exchange = inst.ExchangeID,
@@ -1055,6 +1287,10 @@ local function execute(p, opts)
             cancel_timeout = opts.cancel_timeout,
             cancel_retry_ms = opts.cancel_retry_ms,
             max_cancel_retries = opts.max_cancel_retries,
+            tif = opts.tif,
+            exchange_id = opts.exchange_id or p.exchange,
+            hedge_flag = opts.hedge_flag,
+            min_volume = opts.min_volume,
         }
         if leg.msg ~= "filled" then
             local detail = leg.entry and (leg.entry.reason
@@ -1082,6 +1318,9 @@ function S.place(side, symbol, volume, opts)
     if opts ~= nil and type(opts) ~= "table" then return nil, "opts must be a table" end
     opts = opts or {}
     if QUERY_ONLY and not opts.dry_run then return nil, "query only" end
+    if status.trading_locked and not opts.dry_run then
+        return nil, "trading locked (" .. tostring(status.lock_reason or "locked") .. ")"
+    end
     local p, err = plan(side, symbol, volume, opts)
     if not p then return nil, err end
     if opts.dry_run then return p end
@@ -1092,6 +1331,9 @@ end
 -- 返回每个合约每个方向的结果列表；query_only 时返回 nil, "query only"
 function S.nuke(opts)
     if QUERY_ONLY then return nil, "query only" end
+    if status.trading_locked then
+        return nil, "trading locked (" .. tostring(status.lock_reason or "locked") .. ")"
+    end
     if opts ~= nil and type(opts) ~= "table" then return nil, "opts must be a table" end
     opts = opts or {}
     local _, opt_err = parse_trade_opts(opts)
@@ -1124,6 +1366,13 @@ function S.nuke(opts)
         end
     end
     return results
+end
+
+-- 非阻塞下单：不查持仓、不查盘口、不 yield 等终态，立即返回 order 记录或 nil, err。
+-- 供 strategy-host（如 sibyl 实盘宿主）并发发单使用；配合 S.on_order / S.on_trade 接收流式回报。
+function S.submit(symbol, price, volume, flag, opts)
+    if QUERY_ONLY then return nil, "query only" end
+    return order:insert(symbol, price, volume, flag, opts)
 end
 
 -- 返回 state, order（同 order:trade）；query_only 时返回 "query only", nil
