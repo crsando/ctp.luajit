@@ -935,4 +935,105 @@ do
     t.eq(order_events[1], "1:2:4:OnRtnTrade:filled", "terminal fill delivered before settlement confirm")
 end
 
+-- 18. S.close: single-direction close-only (never opens reverse position)
+do
+    local S, rec = load_trader()
+    S.query_instrument = function (symbol)
+        return { InstrumentID = symbol, ExchangeID = "SHFE", PriceTick = 1 }
+    end
+    S.query_depth_market_data = function ()
+        return { BidPrice1 = 3500, AskPrice1 = 3501, LastPrice = 3500,
+                 UpperLimitPrice = 3800, LowerLimitPrice = 3200 }
+    end
+
+    -- 18a. SHFE long position with both yesterday and today rows -> splits CloseYesterday + CloseToday
+    local cur_positions = {
+        { InstrumentID = "rb2601", PosiDirection = ctp.THOST_FTDC_PD_Long,
+          PositionDate = ctp.THOST_FTDC_PSD_History, Position = 1, ShortFrozen = 0, LongFrozen = 0 },
+        { InstrumentID = "rb2601", PosiDirection = ctp.THOST_FTDC_PD_Long,
+          PositionDate = ctp.THOST_FTDC_PSD_Today, Position = 2, ShortFrozen = 0, LongFrozen = 0 },
+        { InstrumentID = "rb2601", PosiDirection = ctp.THOST_FTDC_PD_Short,
+          PositionDate = ctp.THOST_FTDC_PSD_History, Position = 2, ShortFrozen = 0, LongFrozen = 0 },
+    }
+    S.query_position = function () return cur_positions end
+
+    local dry, derr = S.close("rb2601", "long", { dry_run = true })
+    t.eq(derr, nil, "S.close dry_run succeeds")
+    t.eq(dry.side, "sell", "closing long sells")
+    t.eq(dry.dir, "long", "dir preserved")
+    t.eq(dry.volume, 3, "closes full closable long")
+    t.eq(dry.already_closed, false, "not already_closed")
+    t.eq(#dry.legs, 2, "SHFE splits yd and td legs")
+    t.eq(dry.legs[1].offset, ctp.THOST_FTDC_OF_CloseYesterday, "leg 1 close yesterday")
+    t.eq(dry.legs[1].volume, 1, "leg 1 volume 1")
+    t.eq(dry.legs[2].offset, ctp.THOST_FTDC_OF_CloseToday, "leg 2 close today")
+    t.eq(dry.legs[2].volume, 2, "leg 2 volume 2")
+
+    -- 18b. opts.volume clamps to available without ever opening reverse
+    local clamp, cerr = S.close("rb2601", ctp.THOST_FTDC_PD_Short, { volume = 10, dry_run = true })
+    t.eq(cerr, nil, "S.close with CTP PosiDirection byte succeeds")
+    t.eq(clamp.side, "buy", "closing short buys")
+    t.eq(clamp.volume, 2, "clamped to available short lots, never opens reverse")
+    t.eq(#clamp.legs, 1, "single close leg")
+    t.eq(clamp.legs[1].offset, ctp.THOST_FTDC_OF_CloseYesterday, "short yd leg")
+
+    -- 18c. Live execution fills both legs
+    local wait_close = spawn(S.close, "rb2601", "long")
+    t.eq(#rec.inserts, 1, "first close leg sent")
+    t.eq(rec.inserts[1].volume, -1, "sell 1 yd")
+    t.eq(rec.inserts[1].flag, ctp.THOST_FTDC_OF_CloseYesterday, "first leg is CloseYesterday")
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded, VolumeTraded = 1 }),
+    }
+    service.on_idle()
+    t.eq(#rec.inserts, 2, "second close leg sent after first filled")
+    t.eq(rec.inserts[2].volume, -2, "sell 2 td")
+    t.eq(rec.inserts[2].flag, ctp.THOST_FTDC_OF_CloseToday, "second leg is CloseToday")
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(2, { OrderStatus = ctp.THOST_FTDC_OST_AllTraded, VolumeTraded = 2 }),
+    }
+    service.on_idle()
+    local res, rerr = wait_close()
+    t.eq(rerr, nil, "S.close filled without error")
+    t.eq(res.ok, true, "S.close ok")
+    t.eq(res.volume, 3, "S.close total volume")
+
+    -- 18d. Already closed (no held position in requested direction)
+    cur_positions = {}
+    local empty, eerr = S.close("rb2601", "long")
+    t.eq(eerr, nil, "already closed is not an error")
+    t.eq(empty.ok, true, "already closed ok")
+    t.eq(empty.already_closed, true, "already_closed flag set")
+    t.eq(empty.volume, 0, "already closed volume 0")
+
+    -- 18e. All held lots frozen by existing closing orders
+    cur_positions = {
+        { InstrumentID = "rb2601", PosiDirection = ctp.THOST_FTDC_PD_Long,
+          Position = 2, TodayPosition = 2, YdPosition = 0, ShortFrozen = 2, LongFrozen = 0 },
+    }
+    local frozen, ferr = S.close("rb2601", "long")
+    t.eq(frozen, nil, "all frozen refuses close")
+    t.eq(ferr, "all closing", "all frozen error message")
+
+    -- 18f. Validation, query_only, and trading_locked gates
+    local bad, berr = S.close("rb2601", "sideways")
+    t.eq(bad, nil, "invalid dir rejected")
+    t.eq(berr, "dir must be long or short", "invalid dir message")
+
+    S.lock_trading("reconciling")
+    local locked, lerr = S.close("rb2601", "long")
+    t.eq(locked, nil, "trading_locked blocks S.close")
+    t.eq(type(lerr) == "string" and lerr:find("trading locked", 1, true) ~= nil, true, "locked error")
+
+    local Sq = load_trader({ query_only = true })
+    Sq.query_instrument = S.query_instrument
+    Sq.query_position = function () return cur_positions end
+    Sq.query_depth_market_data = S.query_depth_market_data
+    local qo, qerr = Sq.close("rb2601", "long")
+    t.eq(qo, nil, "query_only blocks S.close")
+    t.eq(qerr, "query only", "query_only error")
+end
+
 t.done()

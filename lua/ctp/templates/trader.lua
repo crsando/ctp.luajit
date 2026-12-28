@@ -11,14 +11,15 @@
 --   S.cancel(key_or_order)     撤单（返回 req_id 或 nil, err）
 --   S.orders() / S.order(key)  查询当日订单簿
 --   S.place(side, symbol, n)   按净持仓下单：先平反向持仓再开仓，对手价让价，按交易所拆平今平昨
+--   S.close(symbol, dir, opts) 单向只平不反手：只平指定方向的可平持仓，规则同 place
 --   S.nuke()                   平掉全部持仓，规则同 place
 --   S.lock_trading(reason)     锁定新报单（查询与撤单不受影响）
 --   S.unlock_trading(sess_id)  校验当前 SessionID 后解锁报单
 --   S.on_order / S.on_trade / S.on_state  可选流式事件钩子
 --
--- config.query_only = true 时 submit / trade / cancel / place / nuke 直接返回错误，不发任何报单（默认 false；place 的 dry_run 不受影响）。
+-- config.query_only = true 时 submit / trade / cancel / place / close / nuke 直接返回错误，不发任何报单（默认 false；place/close 的 dry_run 不受影响）。
 -- config.lock_on_connect = true（或 S.start{ lock_on_connect = true }）时，启动及每次断线/重连自动置 trading_locked = true，
--- 仅拦截新报单（submit / trade / place / nuke），查询与撤单始终畅通；上层服务完成对账后调用 S.unlock_trading(session_id) 放行。
+-- 仅拦截新报单（submit / trade / place / close / nuke），查询与撤单始终畅通；上层服务完成对账后调用 S.unlock_trading(session_id) 放行。
 --
 -- 启动成功之后的断线由 CTP 自动重连、libctpc 自动重走登录链路；断线时正在
 -- 执行的查询立即失败，排队中的查询等重新就绪后再发。
@@ -1323,6 +1324,75 @@ function S.place(side, symbol, volume, opts)
     end
     local p, err = plan(side, symbol, volume, opts)
     if not p then return nil, err end
+    if opts.dry_run then return p end
+    return execute(p, opts)
+end
+
+-- 单向只平不反手：只平指定方向的可平持仓（dir 支持 "long"/"short" 或
+-- THOST_FTDC_PD_Long/THOST_FTDC_PD_Short），绝不会开出反向新仓。
+--   opts.volume            可选，指定最多平几手（正整数；默认平掉全部可平持仓）
+--   opts.slip_ticks        默认 2
+--   opts.timeout           每条腿的超时（毫秒），默认 5000
+--   opts.close_today_first 上期所/能源中心先平今
+--   opts.allow_last_fallback 涨跌停无对手盘时允许回退最新价排队
+--   opts.dry_run           只返回计划，不发报单（query_only 时也可以用）
+-- 无持仓时返回 { ok = true, already_closed = true, side, symbol, dir, exchange, volume = 0, legs = {}, closable }；
+-- 全部被挂单冻结时返回 nil, "all closing"；其他参数/查询失败返回 nil, err。
+function S.close(symbol, dir, opts)
+    if type(symbol) ~= "string" or symbol == "" then return nil, "symbol must be a non-empty string" end
+    local posi_dir, dir_name, side
+    if dir == "long" or dir == ctp.THOST_FTDC_PD_Long then
+        posi_dir, dir_name, side = ctp.THOST_FTDC_PD_Long, "long", "sell"
+    elseif dir == "short" or dir == ctp.THOST_FTDC_PD_Short then
+        posi_dir, dir_name, side = ctp.THOST_FTDC_PD_Short, "short", "buy"
+    else
+        return nil, "dir must be long or short"
+    end
+    if opts ~= nil and type(opts) ~= "table" then return nil, "opts must be a table" end
+    opts = opts or {}
+    if QUERY_ONLY and not opts.dry_run then return nil, "query only" end
+    if status.trading_locked and not opts.dry_run then
+        return nil, "trading locked (" .. tostring(status.lock_reason or "locked") .. ")"
+    end
+    if opts.volume ~= nil and (not is_finite_number(opts.volume) or opts.volume <= 0 or opts.volume % 1 ~= 0) then
+        return nil, "volume must be a positive integer"
+    end
+    if opts.slip_ticks ~= nil and (not is_finite_number(opts.slip_ticks) or opts.slip_ticks < 0) then
+        return nil, "slip_ticks must be a non-negative finite number"
+    end
+    if not opts.dry_run then
+        local _, opt_err = parse_trade_opts(opts)
+        if opt_err then return nil, opt_err end
+    end
+
+    local inst, err = instrument(symbol)
+    if not inst then return nil, err end
+    local positions = S.query_position()
+    if not positions then return nil, "query_position failed" end
+
+    local c = rules.closable(positions, symbol, posi_dir, inst.ExchangeID)
+    if (c.held or 0) <= 0 then
+        return {
+            ok = true, already_closed = true,
+            side = side, symbol = symbol, dir = dir_name, exchange = inst.ExchangeID,
+            volume = 0, legs = {}, closable = c,
+        }
+    end
+    local avail = (c.yd or 0) + (c.td or 0)
+    if avail <= 0 then
+        return nil, "all closing"
+    end
+    local n = opts.volume and math.min(avail, opts.volume) or avail
+    local p
+    p, err = plan(side, symbol, n, opts, positions)
+    if not p then return nil, err end
+    for _, leg in ipairs(p.legs) do
+        if leg.offset == ctp.THOST_FTDC_OF_Open then
+            return nil, "refused open leg in close"
+        end
+    end
+    p.dir = dir_name
+    p.already_closed = false
     if opts.dry_run then return p end
     return execute(p, opts)
 end

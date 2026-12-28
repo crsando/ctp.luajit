@@ -237,4 +237,27 @@ do
     S.stop()
 end
 
+-- 9. on_state hook fires on every state transition and isolates callback errors
+do
+    local states = {}
+    S.on_state = function (state, prev, day)
+        states[#states + 1] = string.format("%s->%s:%s", tostring(prev), tostring(state), tostring(day))
+        if state == "disconnected" then
+            error("on_state boom")
+        end
+    end
+
+    local _, results = spawn()
+    feed({ "OnFrontConnected" }, { "OnRspUserLogin", 0, { TradingDay = "20261228" } })
+    t.eq(results(), true, "start succeeds with on_state hook")
+    feed({ "OnFrontDisconnected", 0x1001 })
+    feed({ "OnFrontConnected" }, { "OnRspUserLogin", 0, { TradingDay = "20261228" } })
+    S.stop()
+
+    t.eq(table.concat(states, ", "),
+        "stopped->starting:20261104, starting->ready:20261228, ready->disconnected:20261228, disconnected->ready:20261228, ready->stopped:20261228",
+        "on_state receives every transition with trading_day and survives errors")
+    S.on_state = nil
+end
+
 t.done()

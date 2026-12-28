@@ -10,6 +10,7 @@
 --   S.get_quote(symbol)        完整一档盘口表（按合约原地复用，零每 tick 分配）
 --   S.get_books()              全部合约的一档盘口表 symbol -> quote_table
 --   S.on_tick(tick)            每个 tick 调用一次，由使用者覆盖
+--   S.on_state(state, prev, trading_day)  状态变化回调（stopped/starting/ready/disconnected，可选）
 --   S.on_health_alert(kind, detail)  丢包增量或行情断流告警回调（可选）
 --   S.check_health(now_ms)     检查丢包与行情断流并按需触发告警
 --
@@ -70,11 +71,23 @@ local status = {
 
 local pending_start = nil -- { session, timer, done }
 
+local function emit_state_hook(state, prev)
+    local fn = S.on_state
+    if type(fn) ~= "function" then return end
+    local ok, err = pcall(fn, state, prev, status.trading_day)
+    if not ok then
+        service.log.error("collector | on_state(%s -> %s) failed: %s",
+            tostring(prev), tostring(state), tostring(err))
+    end
+end
+
 local function set_state(state)
     if status.state ~= state then
-        service.log.debug("collector | state %s -> %s", status.state, state)
+        local prev = status.state
+        service.log.debug("collector | state %s -> %s", prev, state)
         status.state = state
         status.since = os.time()
+        emit_state_hook(state, prev)
     end
 end
 
@@ -409,6 +422,7 @@ function S.on_tick(tick)
     -- do nothing
 end
 
+S.on_state = nil
 S.on_health_alert = nil
 
 function service.on_idle()
