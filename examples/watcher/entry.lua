@@ -47,6 +47,8 @@ function S.boot(profile)
         config = {
             server = accounts["trader"][profile],
             query_only = true,
+            -- 全市场 QryInstrument 含数万条期权/组合回报，默认 10s 容易超时
+            query_timeout_ms = config.query_timeout_ms or 60000,
         } }
 
     service.call(service.get_id(), "start_all")
