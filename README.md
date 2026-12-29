@@ -8,6 +8,7 @@ C++ API 桥接成 C 接口，Lua 模块 `ctp`（`require "ctp"`）通过 LuaJIT 
 lua/ctp/           init.lua（FFI 绑定）、accounts.lua、templates/{collector,trader}.lua
 src/               libctpc.so：Spi 回调 → 队列 → uv_async 唤醒 Lua
 tools/gen.lua      从 CTP 头文件生成请求包装函数和 Lua 用的 cdefs.lua
+tools/md_bench.lua 双行情前置延迟与完整度对比基准工具（支持 TCP RTT + 逐笔配对）
 lib/<CTP_VER>/     CTP SDK（按 ctp-<版本>-<平台> 存放：ctp-6.7.13-linux、ctp-6.7.13-macos、ctp-6.7.10-linux）
 tests/             C 测试、Lua 离线测试
 examples/          基于 service.lua 的示例
