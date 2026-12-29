@@ -43,9 +43,10 @@ function S.boot(profile)
         mailbox_size = 8096,
     }
 
-    service.spawn { name = "trader", source = [[ return require "ctp.templates.trader" ]], 
+    service.spawn { name = "trader", source = [[ return require "ctp.templates.trader" ]],
         config = {
             server = accounts["trader"][profile],
+            query_only = true,
         } }
 
     service.call(service.get_id(), "start_all")

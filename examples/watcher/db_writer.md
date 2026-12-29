@@ -215,8 +215,8 @@ WHERE ts = (SELECT max(ts) FROM ctp_instrument) AND is_trading = true;
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `questdb_conf` | `http::addr=192.168.5.18:9000;` | questdb 连接字符串 |
-| `tick_table` / `daily_table` / `instrument_table` | `ctp_tick` / `ctp_daily` / `ctp_instrument` | 目标表 |
+| `questdb_conf` | `QUESTDB_CONF` 或 `http::addr=192.168.5.18:9000;` | questdb 连接字符串 |
+| `tick_table` / `daily_table` / `instrument_table` | `QUESTDB_*_TABLE` 或 `ctp_tick` / `ctp_daily` / `ctp_instrument` | 目标表 |
 | `batch_size` | `1000` | buffer 达到多少行立即 flush |
 | `flush_interval_ms` | `1000` | 定时 flush 间隔；buffer 为空时不发请求 |
 | `daily_interval_ms` | `300000` | 日表定时写入的间隔 |

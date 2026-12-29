@@ -6,11 +6,16 @@ local qdb = require "questdb"
 local service = require "service"
 local rules = require "tick_rules"
 
+local function env(name)
+    local v = os.getenv(name)
+    return (v and v ~= "") and v or nil
+end
+
 local config = service.config or {}
-local QUESTDB_CONF = config.questdb_conf or "http::addr=192.168.5.18:9000;"
-local TICK_TABLE = config.tick_table or "ctp_tick"
-local DAILY_TABLE = config.daily_table or "ctp_daily"
-local INSTRUMENT_TABLE = config.instrument_table or "ctp_instrument"
+local QUESTDB_CONF = config.questdb_conf or env("QUESTDB_CONF") or "http::addr=192.168.5.18:9000;"
+local TICK_TABLE = config.tick_table or env("QUESTDB_TICK_TABLE") or "ctp_tick"
+local DAILY_TABLE = config.daily_table or env("QUESTDB_DAILY_TABLE") or "ctp_daily"
+local INSTRUMENT_TABLE = config.instrument_table or env("QUESTDB_INSTRUMENT_TABLE") or "ctp_instrument"
 local BATCH_SIZE = config.batch_size or 1000
 local FLUSH_INTERVAL_MS = config.flush_interval_ms or 1000
 local DAILY_INTERVAL_MS = config.daily_interval_ms or 300000

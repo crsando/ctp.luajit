@@ -141,7 +141,13 @@ CTP 柜台提供。不要将真实账户文件提交到 Git，也不要把密码
 http::addr=192.168.5.18:9000;
 ```
 
-可以在 `db_writer` 的 service 配置中传入 `questdb_conf` 覆盖它。例如：
+可以在 `db_writer` 的 service 配置中传入 `questdb_conf`，或通过环境变量 `QUESTDB_CONF` 覆盖它（测试表也可用 `QUESTDB_TICK_TABLE` / `QUESTDB_DAILY_TABLE` / `QUESTDB_INSTRUMENT_TABLE` 覆盖）。例如：
+
+```bash
+QUESTDB_CONF="http::addr=127.0.0.1:9000;" luajit entry.lua gtja-3
+```
+
+也可以在 spawn 配置中覆盖：
 
 ```lua
 service.spawn {
@@ -150,9 +156,6 @@ service.spawn {
     config = { questdb_conf = "http::addr=127.0.0.1:9000;" },
 }
 ```
-
-当前 `entry.lua` 启动 `db_writer` 时传入的是空配置，因此要修改默认地址，需先
-调整根 service 的 spawn 配置，或让默认地址对应可访问的 QuestDB 实例。
 
 ## 启动
 
@@ -241,7 +244,8 @@ collector 由 [`collector.lua`](collector.lua) 实现：`ctp.templates.collector
 
 ## 注意事项
 
-- 账户路径和默认 QuestDB 地址目前都写在代码约定中；账户组名可作为 `entry.lua` 的命令行参数指定。
+- `entry.lua` 启动 `trader` 时强制开启 `query_only = true`，仅用于查询合约，禁止下单或撤单。
+- 账户路径固定为 `~/.ctp.luajit/accounts.lua`；账户组名可作为 `entry.lua` 的命令行参数指定；QuestDB 连接串可通过环境变量 `QUESTDB_CONF` 覆盖。
 - `start_all` 不检查 `start` 的返回值；`query_instrument` 失败时（周末、节假日的定时启动，前置未开放）
   记录错误日志并跳过订阅。
 - 根 service 会根据交易查询结果订阅全部期货合约，每个 tick 一条 service 消息。QuestDB 慢时
