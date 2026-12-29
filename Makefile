@@ -239,18 +239,6 @@ ALL_CXXFLAGS := -std=gnu++17 -fPIC -MMD -MP $(WARN_FLAGS) $(HARDEN_FLAGS) $(ARCH
 ALL_LDFLAGS  := $(SHLIB_LDFLAGS) $(HARDEN_LDFLAGS) $(LDFLAGS)
 LDLIBS       := $(CTP_LDFLAGS) $(PLATFORM_LDLIBS)
 
-# src/log.c is a verbatim copy of service.lua's logger and cannot be edited
-# here, so on macOS the tests link it with -Wno-strncat-size; the sanitizer
-# flags stay the same (Apple clang has ASan/UBSan, just not LSan).
-# src/ctp_stdio.c patches ELF relocation slots; on Mach-O it compiles to the
-# "keep" stub, so its dedicated tests (and the ELF-only slot counting in
-# test-c) only run on Linux.
-ifeq ($(PLATFORM),linux)
-STDIO_TESTS := $(TEST_DIR)/ctp_stdio_test $(TEST_DIR)/libfakectp_norelro.so $(TEST_DIR)/libfakectp_relro.so
-else
-STDIO_TESTS :=
-endif
-
 # ---------------------------------------------------------------------------
 # Sources
 # ---------------------------------------------------------------------------
@@ -377,32 +365,15 @@ uninstall:
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-TEST_ENV := env -u SERVICE_LOG_LEVEL -u SERVICE_LOG_FORMAT -u JOURNAL_STREAM -u CTPC_OUTPUT
-# libfakectp stands in for the SDK, once with partial RELRO and once without,
-# matching the two layouts the bundled SDKs ship with.
-FAKE_CFLAGS := -std=gnu11 -fPIC -shared -fno-builtin -O0 -Wl,-z,lazy
-# Slots ctp_stdio should patch in an SDK library, counted independently by
-# readelf: stderr/stdout and the hooked functions, imported without addend.
-SDK_SLOTS = $$(readelf -rW $(1) | awk '$$3 ~ /GLOB_DAT|JUMP_SLOT|R_X86_64_64/ && $$4 !~ /[1-9a-f]/ {print $$5}' \
-	| sed 's/@.*//' | grep -cxE 'stderr|stdout|printf|puts|perror|write|popen')
+TEST_ENV := env -u SERVICE_LOG_LEVEL -u SERVICE_LOG_FORMAT -u JOURNAL_STREAM
 
 test: test-c test-gen test-lua
 
-test-c: $(TEST_DIR)/ctp_rsp_test $(TEST_DIR)/msgq_test $(TEST_DIR)/flow_test $(TEST_DIR)/lifecycle_test $(STDIO_TESTS)
+test-c: $(TEST_DIR)/ctp_rsp_test $(TEST_DIR)/msgq_test $(TEST_DIR)/flow_test $(TEST_DIR)/lifecycle_test
 	$(TEST_ENV) UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 $(TEST_DIR)/ctp_rsp_test
 	$(TEST_ENV) UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 $(TEST_DIR)/msgq_test
 	$(TEST_ENV) UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 $(TEST_DIR)/flow_test
 	$(TEST_ENV) UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 $(TEST_DIR)/lifecycle_test
-ifeq ($(PLATFORM),linux)
-	@set -e; for lib in norelro relro; do for bind in lazy now; do \
-		$(TEST_ENV) $(TEST_DIR)/ctp_stdio_test $(TEST_DIR)/libfakectp_$$lib.so $$bind; \
-	done; done
-	@set -e; for lib in $(CTP_LIBS); do \
-		$(TEST_ENV) $(TEST_DIR)/ctp_stdio_test --sdk $$lib $(call SDK_SLOTS,$$lib); \
-	done
-else
-	@echo "test-c: ctp_stdio output redirection is ELF-only, skipped on $(PLATFORM)"
-endif
 
 # Every ReqXxx in the SDK header has an exported wrapper, counted
 # independently of tools/gen.lua.
@@ -454,15 +425,6 @@ $(TEST_DIR)/lifecycle_test: tests/c/lifecycle_test.c $(C_SOURCES) $(CXX_SOURCES)
 			-fsanitize=address,undefined -c "$$f" -o "$(TEST_DIR)/asan/$$(basename "$$f" .cpp).o" || exit 1; \
 	done
 	$(CXX) -fsanitize=address,undefined -o $@ $(TEST_DIR)/asan/*.o $(PLATFORM_LDLIBS)
-
-$(TEST_DIR)/ctp_stdio_test: tests/c/ctp_stdio_test.c $(SRC_DIR)/ctp_stdio.c $(SRC_DIR)/log.c | $(TEST_DIR)
-	$(CC) $(ALL_CPPFLAGS) -std=gnu11 $(WARN_FLAGS) -g -o $@ $^ -ldl -lpthread
-
-$(TEST_DIR)/libfakectp_norelro.so: tests/c/fakectp.c | $(TEST_DIR)
-	$(CC) $(FAKE_CFLAGS) -Wl,-z,norelro -o $@ $<
-
-$(TEST_DIR)/libfakectp_relro.so: tests/c/fakectp.c | $(TEST_DIR)
-	$(CC) $(FAKE_CFLAGS) -Wl,-z,relro -o $@ $<
 
 $(TEST_DIR):
 	@mkdir -p $@

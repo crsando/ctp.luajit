@@ -61,32 +61,14 @@ TARGET := $(BUILD_DIR)/libctpc.$(SHLIB)
 
 ### 1.3 测试 —— 按平台拆
 
-- `test-c` 里 `ctp_stdio` 那一组（`libfakectp_*.so`、`--sdk`、`SDK_SLOTS`）在 Darwin 上跳过，理由见 §2.1：改道本来就只支持 ELF。
 - `test-gen` 里的 `nm -D --defined-only` 换成 `nm -gU`（Darwin 语法不同），或者用 `nm -g $(TARGET) | grep ' T _ctp_trader_Req'` 加下划线前缀判断。
 - `as SAN` 相关：Apple clang 支持 ASan/UBSan，macOS 上 `LSAN` 不可用（缺 leak sanitizer 完整支持），测试要按平台降级为 ASan+UBSan。
 
 ## 2. 源码里真正的"硬骨头"
 
-### 2.1 `src/ctp_stdio.c` —— CTP SDK 输出改道（最大的一处）
+### 2.1 CTP SDK 输出（已移除 `ctp_stdio.c`，跨平台统一）
 
-现状：整段实现被 `#if defined(__GLIBC__) && defined(__x86_64__)` 关掉，其他平台**自动降为 `keep`**（README 里已经写了这点）。这部分在 macOS 上不是"坏了"，是"不生效"。
-
-| 依赖 | 位置 | macOS 情况 | 改法 |
-| --- | --- | --- | --- |
-| `dl_iterate_phdr` + `PT_DYNAMIC`/`DT_RELA` 遍历 | 全文 | macOS 用的是 Mach-O：`_dyld_image_count` / `_dyld_get_image_header` / `_dyld_get_image_vmaddr_slide`，重定位在 `__LINKEDIT` 的 `LC_DYLD_CHAINED_FIXUPS`(arm64) 或 `LC_DYLD_INFO` 里 | 重写一遍 Mach-O 版本，见下 |
-| `R_X86_64_GLOB_DAT` / `JUMP_SLOT` / `64` | `patch_relocs` | Mach-O 对应 `X86_64_REBASE` + `X86_64_BIND`（arm64 是 `ARM64_REBASE` + `ARM64_BIND`） | 两种架构各一套 |
-| `fopencookie` | `open_sink` | glibc 专有，macOS 没有 | 用 `funopen(cookie, NULL, writefn, NULL, NULL)`，签名不同要包一层 |
-| `strerror_r` 返回 `char *` | `hook_perror` | macOS 是 POSIX 版返回 `int` | `#ifdef __APPLE__` 包一下 |
-| RELRO 段页对齐后 `mprotect` 可写 | `store_slot` | Mach-O 是 `__DATA_CONST` 段，加载后被 `PROT_READ`，处理方式类似但要找 `__DATA_CONST` 而不是 `PT_GNU_RELRO` | 用 `mach_vm_protect` 或同样 `mprotect` 页对齐即可 |
-
-要支持就得写一份 `#elif defined(__APPLE__)` 分支；但写之前先想清楚**要不要支持**：
-
-- 这一层的价值是"把 SDK 的 stdout/stderr 收进日志"。
-- macOS 上 SDK 采集终端信息同样会 `popen("lshw")` —— 只是报错写法换成 `sh: lshw: not found`。
-- **它和 `CTPC_OUTPUT=keep` 是等价的**，所以最省事的路线是：**macOS 上明确定义为只支持 `keep`**，在 `docs/logging.md` 里写清"macOS 不支持改道"，然后 `ctp_stdio_patch` 直接返回 -1，`ctp_stdio_init` 记一条 `info` 而不是 `warn`（避免每次启动都以为坏了）。
-- 如果一定要支持，Mach-O 解析约 150~200 行 + 两个架构的 bind 解析，代价不小、收益只是一个日志整洁度。
-
-推荐：**V1 先走 `keep`，把"不支持"变成文档里的已知项；V2 再按需补 Mach-O。**
+早期版本曾在 Linux x86-64 + glibc 下通过 `src/ctp_stdio.c` 运行时改写 SDK 的 ELF GOT/PLT 重定位槽来把 SDK 输出收进日志；该机制依赖 glibc/ELF、在 macOS Mach-O 上无法复用且存在运行时改写第三方库内存的风险。现已整体移除 `ctp_stdio.c`：Linux 与 macOS 统一保留 SDK 原生 `stdout` / `stderr` 输出，TUI 或后台落盘场景统一由应用入口层重定向 fd 1/2 处理（见 [docs/logging.md](logging.md#ctp-sdk-自身的输出)）。
 
 ### 2.2 `src/ctpc.cpp` —— flow 文件路径（必改）
 
@@ -118,21 +100,20 @@ macOS 没有 `/dev/shm`。改成一个可配置的根目录：
 
 macOS 没有 `malloc.h`（`malloc` 声明在 `stdlib.h`）。`stdlib.h` 已经 include 了，删掉这一行就行。
 
-### 2.4 `src/log.c` / `src/ctp_stdio.c` —— `__atomic_*` 内建（不改，但要知道）
+### 2.4 `src/log.c` —— `__atomic_*` 内建（不改，但要知道）
 
 `__atomic_load_n`/`__atomic_store_n`/`__atomic_add_fetch` 在 Apple clang 上支持（内部映射到 `stdatomic.h`），**不需要改**。
 但 `log.c` 是 service.lua 的逐字副本，**不能为了 macOS 动它**——好在也不需要动。
 
 ### 2.5 `src/*.cpp` —— `std::cout/cerr`（建议顺手改，和跨平台无关）
 
-`CustomTradeSpi.cpp` 里密码修改的回报用 `std::cout`/`std::cerr` 打（DESIGN.md 里 #14/#15 已有记录）。这和 §2.1 的改道是同一个问题：C++ 流在 `ctp_stdio` 改道的**下游**，改不到。修法是改成 `log_info`/`log_warn`（本来就该改，Linux 上也是漏洞）。
+`CustomTradeSpi.cpp` 里密码修改的回报用 `std::cout`/`std::cerr` 打（DESIGN.md 里 #14/#15 已有记录），统一改成 `log_info`/`log_warn` 会更一致。
 
 ### 2.6 Lua 侧 —— 基本不用改
 
 | 位置 | 情况 |
 | --- | --- |
 | `ffi.load(LIBDIR .. "/libctpc.so")` | **改成按平台选扩展名**：`jutil.os()` 或 `ffi.os`（`"OSX"` / `"Linux"`）→ `.so` / `.dylib`。或者干脆 `ffi.load(LIBDIR .. "/libctpc")`，让 LuaJIT 自己补后缀（LuaJIT 在 Darwin 上会尝试 `.dylib`）——后者更简洁，推荐 |
-| `libthost*_se.so` 名字 | 只出现在 C 侧 `ctp_stdio.c` 的 `ctp_libraries[]`，Lua 不关心 |
 | `uv_async_send(md->async)` / `luv` | libuv 是跨平台的，`uv_async_send` 语义一样（macOS 上底层是 kqueue + pipe），**不用改** |
 | `iconv`（GBK → UTF-8） | `ctp.gbk` 用 FFI 直接调 POSIX `iconv(3)`：Linux 在 glibc（`ffi.C`），macOS 在 `libiconv.dylib`（`ffi.load("iconv")`，不在 `libSystem`）。在 `cast_rsp` 统一转换，打不开时原样返回 |
 | `os.date`/`os.time` | 无差异 |
@@ -159,7 +140,7 @@ macOS 没有 `malloc.h`（`malloc` 声明在 `stdlib.h`）。`stdlib.h` 已经 i
 Makefile 加 `UNAME_S` 分支、`TARGET` 带扩展名、`$ORIGIN`→`@loader_path`。Linux CI 照常跑，macOS 至少 `make` 能过。
 
 **第 2 步：源码最小改动。**
-删 `malloc.h`、flow 目录按平台取、`ctp_stdio` 在 macOS 上返回"不支持"而不是"失败"。
+删 `malloc.h`、flow 目录按平台取。
 
 **第 3 步：拿到 6.7.13+ 的 macOS SDK。**
 这是唯一需要外部依赖的一步，见 §5。
@@ -169,8 +150,6 @@ Makefile 加 `UNAME_S` 分支、`TARGET` 带扩展名、`$ORIGIN`→`@loader_pat
 
 **第 5 步：`trader_smoke`（只查询）。**
 验证登录链路（认证、登录、结算确认）在 mac 版 SDK 上的行为；注意 6.7.13 之前 mac 版 `ReqUserLogin` 签名不同，如果只能用旧版就得打补丁。
-
-**第 6 步（可选）：Mach-O 版 `ctp_stdio`。**
 
 ## 4. 不需要改的部分（避免过度设计）
 
@@ -212,11 +191,8 @@ luajit examples/collector_smoke.lua simnow
 
 # 4. 交易只查询
 luajit examples/trader_smoke.lua simnow
-
-# 5. 输出改道的预期行为（macOS 上应该看到 keep 的提示，而不是警告刷屏）
-CTPC_OUTPUT=keep SERVICE_LOG_LEVEL=debug luajit examples/collector_smoke.lua simnow
 ```
 
 ## 8. 一句话总结
 
-**代码改造量很小**（Makefile 分支 + 2 处 `#ifdef __APPLE__` + 1 个 `malloc.h` + Lua 的 `.dylib` 后缀），**真正的门槛是 CTP 官方的 macOS SDK 版本和分发形式**。最优路径：**CTP 6.7.13+ 官方 universal framework + native arm64 构建 + `CTPC_OUTPUT=keep`（不改道）**。
+**代码改造量很小**（Makefile 分支 + `#ifdef __APPLE__` flow 目录 + 删 `malloc.h` + Lua 的 `.dylib` 后缀），**真正的门槛是 CTP 官方的 macOS SDK 版本和分发形式**。最优路径：**CTP 6.7.13+ 官方 universal framework + native arm64 构建**。

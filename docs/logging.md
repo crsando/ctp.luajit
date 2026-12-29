@@ -71,75 +71,20 @@ Lua 侧没有日志接口，需要时自行输出。
 
 ## CTP SDK 自身的输出
 
-> 这是 libctpc 对 CTP SDK 库的运行时改造，默认开启。概要、后果和升级 SDK 时的检查
-> 步骤见 [README](../README.md#️-特别提示libctpc-会在运行时改造-ctp-sdk-库)。
+`libctpc` **不会**在运行时修改 CTP SDK 的符号表或拦截其 stdio：Linux 和 macOS 行为一致，
+SDK 自身的输出直接写到进程的 `stdout` / `stderr`。
 
-CTP 的 `libthostmduserapi_se.so` / `libthosttraderapi_se.so` 会自己往 stdout/stderr
-打印（`fprintf(stderr)`、`printf`、`puts`、`perror`、对 fd 1/2 的 `write`）。默认情况下，
-libctpc 会在第一次创建 CTP API 之前，把这些输出改道进 logger：
+需要注意两点：
 
-```text
-2026-10-26 14:02:11.031 WARN  [ctp] ...      # SDK 写 stderr 的内容
-2026-10-26 14:02:11.032 INFO  [ctp] ...      # SDK 写 stdout 的内容
-```
-
-于是它们和其他日志一样受 `SERVICE_LOG_LEVEL` / `SERVICE_LOG_FORMAT` 控制，每行一次
-`write(2)`，不会与其他日志交错。
-
-| `CTPC_OUTPUT` | 行为 |
-| --- | --- |
-| `log`（默认） | SDK 输出按行变成 `[ctp]` 日志：stdout 为 `info`，stderr 为 `warn` |
-| `null` | SDK 输出直接丢弃 |
-| `keep` | 不做任何修改，SDK 照常写 stdout/stderr（出现问题时的退路） |
-
-与 `SERVICE_LOG_LEVEL` 一样，只在第一次创建 CTP API 时读取一次，需在启动前设置；取值不区分大小写。
-
-### 实现方式
-
-实现在 `src/ctp_stdio.c`。只改两个 SDK 库自己的导入槽，进程里其他代码、fd 2、
-libc 的 `stdout`/`stderr` 都保持不变：
-
-- `stderr`、`stdout` 的 `GLOB_DAT` 槽改为指向 libctpc 的两个 `FILE *`（用
-  `fopencookie` 创建，按行交给 logger）。SDK 对这两个流的 `fprintf`、`fputs`、
-  `fwrite`、`fputc`、`vfprintf` 因此全部改道，无需逐个接管。
-- `printf`、`puts`、`perror` 在 libc 内部使用 libc 自己的流，`write` 直接写 fd，
-  所以这四个函数槽换成 libctpc 的替代函数。`write` 只截获 fd 1/2，其他 fd
-  （流文件、socket）原样转给 libc。
-- SDK 采集穿透式监管终端信息时会经 `popen` 执行 `lshw -class disk|grep serial`、
-  `dmidecode -t 1 | grep "Serial Number"` 等命令。子进程的 stderr 直接继承 fd 2，
-  不经过上面任何一个槽位，于是会出现 `WARNING: you should run this program as
-  super-user`、`sh: 1: dmidecode: not found`。`popen` 槽也被替换：命令包成
-  `{ 原命令\n} 2>/dev/null` 再执行，stdout 照常交还 SDK，采集结果不变，只丢弃
-  stderr（`log` 模式下在 `debug` 级别记录执行的命令）。
-- 部分 SDK（ctp 6.7.8、6.7.11、openctp）带 RELRO，`stderr`/`stdout` 槽在加载后是
-  只读的，修改时临时 `mprotect` 为可写，改完恢复。
-
-各 SDK 导入的函数不同，被修改的槽数也不同：ctp 6.7.8 / 6.7.11 不导入 `write`，
-为 6 个；openctp 只导入 `write`（也不采集终端信息），为 1 个；其余为 7 个。`SERVICE_LOG_LEVEL=debug` 时
-会记录每个库实际修改的槽数；某个库一个都没改成时记一条 `warn`。
-
-### 限制
-
-- 只支持 Linux x86-64 + glibc；其他平台上相当于 `keep`。
-- SDK 在加载时（构造函数里）就缓存起来的 `FILE *`，以及 libc / libstdc++ 内部的输出
-  （例如 `std::terminate`、`abort`、断言失败的提示）不受影响，仍然写到原 stderr。
-- 未写完一行（没有换行）的输出会留在缓冲中，进程退出时可能丢失。
-- 丢弃 `lshw` / `dmidecode` 的 stderr 只是不再显示，并不让采集成功：非 root 运行或
-  未安装 dmidecode 时，硬盘序列号、BIOS 序列号、CPU ID 等字段仍然为空。需要完整
-  采集信息时，安装 dmidecode 并按期货公司要求的权限运行；想看原始报错可设
-  `CTPC_OUTPUT=keep`。
-
-### 测试
-
-```bash
-make test
-```
-
-`tests/c/fakectp.c` 模拟 SDK，通过上述每一种途径打印；测试分别在无 RELRO / 部分
-RELRO、延迟绑定 / 立即绑定四种组合下检查每种输出都变成一条 `[ctp]` 记录、其他 fd
-不受影响、进程自身的 stderr 不受影响、`null` 模式不输出，以及 `popen` 子进程的
-stdout 照常读回、stderr 和 sh 的 "not found" 不会写到 fd 2。另外对当前 `CTP_VER` 的两个
-真实库检查修改的槽数，与 `readelf` 独立统计的结果比对。
+- **Linux 穿透式监管采集提示**：Linux 版官方 CTP SDK 采集终端硬件信息时会通过 `popen`
+  调用 `dmidecode`、`lshw` 等命令。如果以非 root 运行或未安装对应工具，子进程的报错
+  （如 `WARNING: you should run this program as super-user.`、`sh: 1: dmidecode: not found`）
+  会直接打印到 `stderr`。这同时也是采集不完整的直接信号；期货公司要求完整上报时，请安装
+  对应工具并按要求权限运行。
+- **搭配 TUI 或需要统一收口输出时**：应在应用入口层把进程级 fd 1/2 重定向到日志文件，
+  而不是在绑定层打补丁——例如搭配 `termbox.luajit` 时调用
+  `termbox.redirect_stdio("logs/app.log")`，或在 CLI / systemd 中使用 `>> app.log 2>&1`。
+  这样可以一次性接管 `libctpc`、`service.log`、CTP SDK 以及运行时异常输出，且跨平台行为完全一致。
 
 ## 与 service.lua 保持一致
 

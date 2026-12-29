@@ -20,7 +20,6 @@
 
 extern "C" {
 #include "log.h"
-#include "ctp_stdio.h"
 #include "flow.h"
 #include "msgq.h"
 #include "ctpc.h"
@@ -139,7 +138,6 @@ bool load_sdk_library(const char *requested, bool is_trader, const char *create_
         // Keep SDK handles resident for process lifetime: vendor SDKs have global
         // static state and background threads that are unsafe to dlclose().
         handles.emplace(resolved, handle);
-        ctp_stdio_patch_library(resolved.c_str());
     }
 
     dlerror();
@@ -253,7 +251,6 @@ int ctp_md_start(ctp_md_t * md) {
     log_debug("ctp_md_start | init Spi/Api | flow path %s | mode %s",
         flow_path, md->production_mode ? "production" : "eval");
 
-	ctp_stdio_init();
 	CThostFtdcMdApi * pMdUserApi = create_md_api(md->md_lib, flow_path, md->production_mode);   // 创建行情实例
 	if (pMdUserApi == NULL) {
 		log_error("ctp_md_start | CreateFtdcMdApi failed");
@@ -412,7 +409,6 @@ int ctp_trader_start(ctp_trader_t * trader) {
     log_debug("ctp_trader_start | flow path %s | mode %s",
         flow_path, trader->production_mode ? "production" : "eval");
 
-    ctp_stdio_init();
     CThostFtdcTraderApi * pTradeUserApi = create_trader_api(trader->trader_lib, flow_path, trader->production_mode); // 创建交易实例
     if (pTradeUserApi == NULL) {
         log_error("ctp_trader_start | CreateFtdcTraderApi failed");

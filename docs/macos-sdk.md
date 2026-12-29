@@ -286,8 +286,7 @@ test          125 request wrappers / 155 Lua checks / C tests           ✓
 
 ### 9.1 SDK 的终端信息采集走 IOKit，不 popen
 
-Linux 版 SDK 用 `popen("lshw")` / `popen("dmidecode")` 采集硬件信息，这也是
-`ctp_stdio` 要改道 `popen` 的原因。**macOS 版完全不 `popen`**（`nm -u` 里没有
+Linux 版 SDK 用 `popen("lshw")` / `popen("dmidecode")` 采集硬件信息。**macOS 版完全不 `popen`**（`nm -u` 里没有
 `popen` / `fork` / `posix_spawn`），改用 IOKit：
 
 ```
@@ -297,17 +296,12 @@ _IOServiceGetMatchingService   _IOServiceMatching   ...
 
 后果：
 
-- README 里"`dmidecode: not found`"那类问题在 macOS 上不会出现；
+- Linux 下常见的 `dmidecode: not found` 那类 `stderr` 报错在 macOS 上不会出现；
 - 但 **macOS 上未授权时硬件序列号同样可能为空** —— 它现在依赖 IOKit 权限和
   Xcode 环境（官方 README：「开发者需要配置 Xcode 开发环境，否则采集模块可能无法正常使用」）。
   实际影响是上报给期货公司的信息不完整，属于合规问题，不是程序问题。
 
-### 9.2 输出改道完全不生效
-
-`ctp_stdio` 操作 ELF 重定位槽，Mach-O 上没有对应的东西，所以 macOS 上等于
-`CTPC_OUTPUT=keep`，启动时记一条 info。SDK 的输出直接写终端。
-
-### 9.3 libuv 的 install_name
+### 9.2 libuv 的 install_name
 
 Homebrew 的 `libuv.dylib` 自带绝对路径 install_name
 （`/opt/homebrew/opt/libuv/lib/libuv.1.dylib`），会被烤进 `libctpc.dylib`。
@@ -316,14 +310,14 @@ Homebrew 的 `libuv.dylib` 自带绝对路径 install_name
 
 不属于 Homebrew 的 libuv（比如自己编的 `~/Develop/libuv`）不走这段改写。
 
-### 9.4 universal 构建
+### 9.3 universal 构建
 
 `ARCHS="arm64 x86_64"` 会链接出 universal 的 `libctpc.dylib`（SDK framework 本身就是
 universal）。**但 Homebrew 的 libuv 只有宿主架构**，所以会因为缺 x86_64 那份失败。
 `make` 会提前给出提示而不是让 ld 报一句含糊的 `found architecture 'arm64'`。
 要真出 universal 包，得先自己 `./configure` 一个双架构 libuv。
 
-### 9.5 其他确认过没问题的
+### 9.4 其他确认过没问题的
 
 | 项 | 结论 |
 | --- | --- |

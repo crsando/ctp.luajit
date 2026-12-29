@@ -87,10 +87,11 @@ lib/<CTP_VER>/                         CTP SDK
   时记下 FrontID/SessionID，下一个 ref 取 `max(MaxOrderRef, 用过的最大值) + 1`，跨重连也只增不减；
   SPI 线程不再改写 OrderRef（#11）。
 
-### 2.6 CTP SDK 输出改道
+### 2.6 CTP SDK 自身的输出
 
-见 README 特别提示和 [docs/logging.md](docs/logging.md)。改道操作的是 ELF 重定位表，
-**只在 Linux x86-64 + glibc 上生效**；macOS 上明确降级为 `keep`。
+`libctpc` 不在运行时改写 CTP SDK 符号表或拦截 stdio（已移除旧版 Linux 专用的
+`src/ctp_stdio.c`）。Linux 与 macOS 行为一致：SDK 输出直接写进程 `stdout` / `stderr`；
+搭配 TUI 或需要统一落盘时，由应用入口层重定向 fd 1/2 处理（见 [docs/logging.md](docs/logging.md)）。
 
 ### 2.7 Linux / macOS 双平台 ✅
 
@@ -99,8 +100,8 @@ lib/<CTP_VER>/                         CTP SDK
   RELRO 是 ELF 专有）、SDK 链接方式（`-l` / `-framework`）。
 - SDK 按平台各放一个 `lib/<CTP_VER>/` 目录，私有安装目录的设计（2.3）不变；混用会直接
   报错，不会悄悄链接错库。
-- 源码只有两处平台分支：`src/flow.c` 的 flow 文件根目录（`$TMPDIR` / `/dev/shm`，可用
-  `CTPC_FLOW_DIR` 覆盖）和 `src/ctp_stdio.c` 的 Mach-O 降级。
+- 源码只有一处平台分支：`src/flow.c` 的 flow 文件根目录（`$TMPDIR` / `/dev/shm`，可用
+  `CTPC_FLOW_DIR` 覆盖）。
 - Lua 侧按 `ffi.os` 选 `libctpc.so` / `libctpc.dylib`。
 - GBK 转换统一在 `cast_rsp`（`lua/ctp/init.lua`）做一次：回报里的文本字段（字段名以
   Name/Msg/Content/Memo/Remark 结尾，外加 Message、RetInfo、UserEventInfo）转成
@@ -186,12 +187,11 @@ lib/<CTP_VER>/                         CTP SDK
 - ✅ 多进程/同进程多实例同账号 `CTPC_FLOW_DIR` 冲突：见 2.8，改为按 `<pid>-<seq>` 隔离 + `flock` 存活锁与自动回收（[`src/flow.c`](src/flow.c)）。
 - ✅ 分配与空指针防护：`trader.c` / `md.c` / `CustomMdSpi.cpp` / `CustomTradeSpi.cpp` 均检查分配结果；`ctp_md_init` / `ctp_trader_init` 支持 `NULL` 并在 OOM 时返回 `NULL`；`OnRtnOrder` / `OnRtnTrade` 补上 `pField == NULL` 防护。
 - ✅ 字符串长度与边界防护：`ctpc.h` 的 `app_id` / `auth_code` 改为 `TThostFtdcAppIDType`（33 字节）/ `TThostFtdcAuthCodeType`（17 字节），消除 `reqAuthenticate` 的栈溢出风险；`ctpc.cpp` / `CustomMdSpi.cpp` / `CustomTradeSpi.cpp` 全部 `strcpy` 改为有界拷贝；`flow.c` 保持 `base` 与完整路径长度检查避免越界。
-- ✅ `ctp_stdio.c` 平台分支修复：非 x86-64 glibc 且非 macOS 平台改为 `#elif defined(CTP_STDIO_SUPPORTED)` + `keep` 降级，避免引用未定义的 `ctp_libraries` 导致编译失败。
+- ✅ 移除 `ctp_stdio.c`（Linux 专用 ELF GOT/PLT 运行时 stdio 拦截及对应 `fakectp` 测试），统一 Linux / macOS 行为，消除运行时改写第三方 `.so` 内存及 `hook_write` fd 复用风险；TUI 场景由应用入口层重定向 fd 1/2 接管。
 - ✅ macOS `make install` 改为复制 `build/` 下已完成 ad-hoc 签名的 framework（`$(BUILD_CTP_LIBS)`），避免安装原始未签名副本。
 - ✅ 补齐 `ctp_md_free` / `ctp_trader_free` 与 Lua `ffi.gc`：`ctpc.cpp` 导出释放函数（先幂等 `stop` 再 `msgq_delete` + `free`，空指针安全），`lua/ctp/init.lua` 在 `new_collector` / `new_trader` 中绑定 `ffi.gc` 终结器，新增 `lifecycle_test`（ASan/UBSan）与 Lua GC 测试。
 - ✅ **C 层跨线程同步与 `Release()` 顺序**：`ctp_trader_t.password` 经 `_lock`（`uv_mutex_t`）由 `ctp_trader_set_password` / `ctp_trader_get_password` 同步读写，`state` / `front_id` / `session_id` 使用原子 acquire/release（`ctp_md_state` / `ctp_trader_state`），`Trader:session_info()` 改为直接读 Lua `self.session`；`ctp_md_stop` / `ctp_trader_stop` 均在 `Release()` 前调用 `RegisterSpi(NULL)`。
 - ✅ **纯 Lua 常量拆分与报单/定价保护**：拆出零 FFI/SDK 依赖的 `lua/ctp/constants.lua` 供 `ctp.order_rules` 离线复用；`Trader:order_insert` 增加第 5 参数 `opts`（支持限价 `IOC/FAK/FOK`、`ExchangeID`、`HedgeFlag`、`MinVolume`）；`order_rules.aggressive_price` 默认在封板空盘口返回 `nil, "no_opponent_quote"`（显式 `allow_last_fallback = true` 才回退 `LastPrice` 并在第 3 返回值标记）；`CustomTradeSpi` 与 `templates/trader.lua` 补齐 `OnRspQryInstrumentCommissionRate` / `S.query_instrument_commission_rate`。
-- [ ] **`hook_write` fd 复用问题**：进程关闭 fd 1/2 后，socket 复用该编号时 SDK 的写会被吞进日志。
 - [ ] **回报侧代码生成**：将 `CUSTOM_ON` 列表也改为由 `tools/gen.lua` 生成，覆盖全部 `OnRsp*` / `OnRtn*`。
 
 ### Lua 层、模板与示例

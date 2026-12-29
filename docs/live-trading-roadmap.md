@@ -69,7 +69,7 @@
 
 #### #5 穿透式监管字段、采集自检与生产/测评模式诊断（P1）
 - `CustomTradeSpi::reqAuthenticate` 与 `reqUserLogin` 未支持配置 `UserProductInfo`、`AuthInfo` 等实盘柜台常校验的字段。
-- Linux 下 `CTPC_OUTPUT=log` 默认吞掉 `dmidecode` / `lshw` 的错误输出，非特权运行采集不到硬件信息时无自检提示；CTP 6.7.13+ 连测评/SimNow 前置忘记设置 `production = false` 时缺少直白提示。
+- Linux 下非特权运行或缺少 `dmidecode` / `lshw` 时采集硬件信息不完整缺少自检提示；CTP 6.7.13+ 连测评/SimNow 前置忘记设置 `production = false` 时缺少直白提示。
 
 #### #6 回报侧 SPI 代码生成（P1）
 - `CustomTradeSpi` 目前仅手写宏转发 18 个回调，缺少 `OnRtnTradingNotice`、`OnRspQrySettlementInfo` 等私有流/会话流/查询回调（注：由于 #2 已架构性移除 `PublicTopic` 订阅，`OnRtnInstrumentStatus` / `OnRtnBulletin` 等公有流广播不再下发）。应扩展 `tools/gen.lua` 从 `ThostFtdcTraderApi.h` 自动生成回报转发代码，消除手工维护 `CUSTOM_ON` 漏绑回调的隐患。

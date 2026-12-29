@@ -74,90 +74,6 @@ service.call("trader", "status")  -- state / front_id / session_id / trading_day
 模板丢弃本次的部分结果，等待至少 50ms 再发起同一查询。排队、回包和重试共用入队时设置的 10 秒超时。
 模板还提供订单簿。
 
----
-
-## ⚠️ 特别提示：libctpc 会在运行时改造 CTP SDK 库
-
-> **libctpc 在第一次创建 CTP API 之前，会改写 `libthostmduserapi_se.so` /
-> `libthosttraderapi_se.so` 在内存中的导入表（GOT），改变 CTP 库自身的输出行为。**
-> 这是默认开启的。磁盘上的 SDK 文件不会被修改，进程里 CTP 库以外的代码也不受影响。
-> 遇到任何疑似与此有关的问题，先用 `CTPC_OUTPUT=keep` 关掉它对比。
-
-### 为什么
-
-CTP 库会绕过我们的日志系统，直接往 stdout/stderr 写东西，和程序日志混在一起，
-也无法按级别过滤：
-
-- 库内的 `fprintf(stderr)`、`printf`、`puts`、`perror`、对 fd 1/2 的 `write`；
-- 采集穿透式监管终端信息时，经 `popen` 执行 `lshw`、`dmidecode`，子进程的报错直接写到
-  终端，例如：
-
-  ```text
-  WARNING: you should run this program as super-user.
-  sh: 1: dmidecode: not found
-  ```
-
-日志实现（`src/log.c`）与 service.lua 共用、必须保持逐字一致，不能为此改动，因此只能
-在 CTP 库这一侧处理。
-
-### 改了什么
-
-| CTP 库导入的符号 | 改造后 |
-| --- | --- |
-| `stderr`、`stdout`（数据槽） | 指向 libctpc 的流，SDK 对它们的 `fprintf` / `fputs` / `fwrite` / `fputc` / `vfprintf` 全部改道 |
-| `printf`、`puts` | 按行写入日志，`INFO  [ctp] ...` |
-| `perror`、写 stderr 的上述函数 | 按行写入日志，`WARN  [ctp] ...` |
-| `write` | 仅 fd 1/2 改道进日志；其他 fd（流文件、socket）原样交给 libc |
-| `popen` | 命令包成 `{ 原命令\n} 2>/dev/null` 执行：stdout 照常交还 SDK，**stderr 丢弃** |
-
-由环境变量 `CTPC_OUTPUT` 控制（只在启动时读取一次，不区分大小写）：
-
-| 取值 | 行为 |
-| --- | --- |
-| `log`（默认） | 如上，SDK 输出并入日志 |
-| `null` | SDK 输出全部丢弃 |
-| `keep` | 不做任何改造，与原版 SDK 行为完全相同 |
-
-### macOS 上不支持
-
-改道依赖 ELF 的重定位表，macOS 是 Mach-O，没有对应的槽可改。**macOS 上自动等于
-`keep`**，启动时记一条 `info`（不是 `warn`）：SDK 的输出照旧写终端。
-见 [`docs/platform-portability.md`](docs/platform-portability.md)。
-
-### 必须知道的后果
-
-- **终端信息采集并没有因此成功。** 丢弃 `lshw` / `dmidecode` 的报错只是不再显示：
-  非 root 运行或未安装 dmidecode 时，上报给期货公司的硬盘序列号、BIOS 序列号、CPU ID
-  仍然为空。期货公司要求完整采集信息时，需安装 dmidecode 并以其要求的权限运行。
-  想看原始报错：`CTPC_OUTPUT=keep`。
-- **只支持 Linux x86-64 + glibc**，其他平台（含 macOS）上自动相当于 `keep`。
-- 覆盖不到：SDK 加载时就缓存起来的 `FILE *`，以及 libc / libstdc++ 内部的输出
-  （`std::terminate`、`abort`、断言失败），它们仍写到原 stderr。
-
-### 升级或更换 CTP SDK 时
-
-改造依赖 SDK 的导入表，换 SDK 版本后务必重新验证：
-
-```bash
-make test CTP_VER=<新版本目录>
-```
-
-测试会用 `readelf` 独立统计应改的槽数，与实际改动比对。运行时若某个库一个槽都没改成，
-会记一条 `warn`；设 `SERVICE_LOG_LEVEL=debug` 可看到每个库实际改了几个槽。
-已知各版本的槽数：
-
-| SDK | 槽数 | 说明 |
-| --- | --- | --- |
-| ctp 6.3.15、6.6.7、6.6.9、6.7.7、6.7.9-p1、6.7.10 | 7 | |
-| ctp 6.7.13 | 6（md）/ 7（trader） | 行情库不导入 `popen` |
-| ctp 6.7.8、6.7.11 | 6 | 不导入 `write`；依赖 `libssl.so.1.1` |
-| openctp 6.7.7、6.7.10 | 1 | 只导入 `write`，不采集终端信息 |
-
-实现在 [`src/ctp_stdio.c`](src/ctp_stdio.c)，测试在 [`tests/c/`](tests/c/)，
-完整说明见 [`docs/logging.md`](docs/logging.md#ctp-sdk-自身的输出)。
-
----
-
 ## 构建与安装
 
 依赖：Linux 上 gcc/g++，macOS 上 Apple clang（`cc`/`c++`，随 Xcode 命令行工具）；
@@ -194,8 +110,7 @@ make CTP_VER=ctp-6.7.13-macos
 make CTP_VER=ctp-6.7.13-macos test
 ```
 
-macOS 上已知的差异只有两处：CTP SDK 的输出改道不做（等同 `CTPC_OUTPUT=keep`），
-以及 flow 文件根目录默认用 `$TMPDIR`（macOS 没有 `/dev/shm`，均可用 `CTPC_FLOW_DIR` 覆盖）。
+macOS 与 Linux 的运行时差异只有一处：flow 文件根目录默认用 `$TMPDIR`（Linux 为 `/dev/shm`，均可用 `CTPC_FLOW_DIR` 覆盖）。
 
 ### Flow 文件目录与同账号多进程
 
