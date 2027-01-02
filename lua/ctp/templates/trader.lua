@@ -1184,9 +1184,15 @@ function R.OnRspUserPasswordUpdate(rsp)
 end
 
 -- Handle Error
+local FRONT_HANDSHAKE_ERR = 4040
+local HANDSHAKE_HINT = " (check server.production: true for live/SimNow, false for eval fronts; or server.provider)"
+
 function R.OnRspError(rsp)
     local err = rsp_error(rsp)
     service.log.debug("R.OnRspError: %s", inspect(rsp))
+    if rsp.rsp_info and rsp.rsp_info.ErrorID == FRONT_HANDSHAKE_ERR then
+        return chain_failed("handshake", (err or "4040") .. HANDSHAKE_HINT)
+    end
     if pending_start and err then
         pending_start.last_error = err
     end

@@ -126,11 +126,24 @@ do
             auth_code = string.rep("c", 17) }
     end, "auth_code is longer than 16 bytes", "oversized auth_code refused before reqAuthenticate")
     local max_auth = ctp.new_trader {
-        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = "u", pass = "p",
+        front_addr = "tcp://127.0.0.1:1", broker = "9999", user = string.rep("u", 15), pass = "p",
         app_id = string.rep("a", 32), auth_code = string.rep("c", 16),
     }
+    t.eq(ffi.string(max_auth.trader.user), string.rep("u", 15), "15-byte TThostFtdcUserIDType accepted")
     t.eq(ffi.string(max_auth.trader.app_id), string.rep("a", 32), "32-byte app_id accepted")
     t.eq(ffi.string(max_auth.trader.auth_code), string.rep("c", 16), "16-byte auth_code accepted")
+    -- 15-byte UserID must not crash request_struct when target struct has 12-byte InvestorID
+    local long_user_qry = ctp.totable(max_auth:request_struct("QryTradingAccount"), "CThostFtdcQryTradingAccountField")
+    t.eq(long_user_qry.BrokerID, "9999", "BrokerID default filled for 15-byte user")
+    t.eq(long_user_qry.InvestorID, "", "12-byte InvestorID default skipped safely when user > 12 bytes")
+    t.raises(function ()
+        ctp.new_trader { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = string.rep("u", 16), pass = "p" }
+    end, "user is longer than 15 bytes", "oversized 16-byte user refused")
+    local max_md = ctp.new_collector { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = string.rep("m", 15) }
+    t.eq(ffi.string(max_md.md.user), string.rep("m", 15), "collector 15-byte user accepted")
+    t.raises(function ()
+        ctp.new_collector { front_addr = "tcp://127.0.0.1:1", broker = "9999", user = string.rep("m", 16) }
+    end, "user is longer than 15 bytes", "collector oversized 16-byte user refused")
 
     -- empty subscribe/unsubscribe returns CTPC_E_INVALID instead of an FFI type error
     local rc_sub, err_sub = default_md:subscribe {}
@@ -467,6 +480,25 @@ do
     collectgarbage("collect")
     collectgarbage("collect")
     t.eq(true, true, "ffi.gc collected Collector and Trader cleanly")
+
+    -- ctp.accounts respects CTP_ACCOUNTS_FILE and validates table return value
+    local tmp_acc = string.format("/tmp/ctpc_accounts_%d.lua", os.time())
+    local f_acc = assert(io.open(tmp_acc, "wb"))
+    f_acc:write('return { trader = { demo = { broker = "9999", user = "123456789012345" } } }\n')
+    f_acc:close()
+    ffi.C.setenv("CTP_ACCOUNTS_FILE", tmp_acc, 1)
+    package.loaded["ctp.accounts"] = nil
+    local loaded_acc = require "ctp.accounts"
+    t.eq(loaded_acc.trader.demo.user, "123456789012345", "CTP_ACCOUNTS_FILE loads custom accounts table")
+
+    local f_bad = assert(io.open(tmp_acc, "wb"))
+    f_bad:write('return "not_a_table"\n')
+    f_bad:close()
+    package.loaded["ctp.accounts"] = nil
+    t.raises(function () require "ctp.accounts" end, "must return a table", "non-table accounts file rejected")
+    package.loaded["ctp.accounts"] = nil
+    ffi.C.unsetenv("CTP_ACCOUNTS_FILE")
+    os.remove(tmp_acc)
 end
 
 t.done()

@@ -260,4 +260,19 @@ do
     S.on_state = nil
 end
 
+-- 10. ErrorID 4040 handshake mismatch fails start immediately with diagnostic hint
+do
+    take_calls()
+    local co, results = spawn { timeout = 10000 }
+    feed({ "OnFrontConnected" }, { "OnRspError", 4040 })
+    t.eq(coroutine.status(co), "dead", "4040 fails collector start immediately")
+    local ok, err = results()
+    t.eq(ok, nil, "4040 start returns nil")
+    t.eq(type(err) == "string" and err:find("handshake failed: 4040 msg (check server.production:", 1, true) ~= nil,
+        true, "4040 error carries production/provider diagnostic hint: " .. tostring(err))
+    t.eq(timers[#timers].active, false, "start timeout cancelled on 4040")
+    t.eq(take_calls(), "start; stop", "collector stopped on 4040")
+    t.eq(S.status().state, "stopped", "collector state stopped on 4040")
+end
+
 t.done()

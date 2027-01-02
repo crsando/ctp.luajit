@@ -41,7 +41,7 @@
 | **#1** | **P0** | 查询队列双层流控（`-2/-3` 与 `ErrorID 90`）、单调队头超时与重连报单锁解耦 | `lua/ctp/templates/trader.lua`、`lua/ctp/order_book.lua`、`src/macros.h` | ✅ 已定稿实施 |
 | **#2** | **P0** | 不订阅公有流、私有流固定 `THOST_TERT_RESUME` 与 `S.on_order` 终态幂等去重 | `src/ctpc.cpp`、`lua/ctp/templates/trader.lua` | ✅ 已定稿实施 |
 | **#3** | **P0** | 断线期间超时撤单耗尽重试导致的“幽灵在途挂单”重连精准自动补撤 | `lua/ctp/order_book.lua`、`lua/ctp/templates/trader.lua` | ✅ 已定稿实施 |
-| **#5** | **P1** | 穿透式监管字段补全（`UserProductInfo` 等）、Linux 终端采集自检与生产/测评模式诊断提示 | `src/ctpc.h`、`src/CustomTradeSpi.cpp`、`lua/ctp/init.lua`、`lua/ctp/accounts.lua` | 待讨论 |
+| **#5** | **P1** | `UserID` 长度对齐、`CTP_ACCOUNTS_FILE` 环境变量与 `ErrorID 4040` 握手模式快速诊断 | `src/ctpc.h`、`lua/ctp/init.lua`、`lua/ctp/accounts.lua`、`lua/ctp/templates/{trader,collector}.lua` | ✅ 已定稿实施 |
 | **#6** | **P1** | 回报侧代码自动生成（扩展 `tools/gen.lua` 自动生成私有流/会话流/查询全量 SPI 回调转发） | `tools/gen.lua`、`src/CustomTradeSpi.h/.cpp` | 待讨论 |
 | **#7** | **P1** | 核心行情清洗模块 `ctp.tick_rules` 提炼 + `order_book` 按合约报撤单/FAK 撤单事实计数器 | `lua/ctp/tick_rules.lua`、`lua/ctp/templates/collector.lua`、`lua/ctp/order_book.lua` | 待讨论 |
 | **#8** | **P2** | 热路径紧凑 FFI Tick / 原生 `.ybt` 盘中旁路录制器、`uv_async_t` 停机安全与 `S.place` 并发互斥锁 | `lua/ctp/init.lua`、`src/md.c`、`src/trader.c`、`lua/ctp/templates/trader.lua` | 待讨论 |
@@ -152,3 +152,14 @@
    - **时机 A（`OnRspSettlementInfoConfirm` -> `book:on_ready()` 即刻补撤）**：连接进入 `ready` 时，对所有满足 `not o.terminal and o.cancel_wanted and not o.cancel_sent and o.raw ~= nil`（柜台已确认存在）的订单立即重置一轮瞬态重试预算并发出 `send_cancel`；由于 `RESUME` 增量流在 `OnRspUserLogin` 后早已先于 `SettlementConfirm` 到达，断线期已成交/已撤订单此时已是 `terminal = true`，零撤单配额浪费。
    - **时机 B（`ready` 态下首条柜台存活证据兜底）**：若报单在断线前瞬间发出、当时尚未收到任何回报（`o.raw == nil`），`on_ready()` 不盲发撤单（若报文未达柜台则零 `ErrorID = 25` 报错）；一旦重连 `ready` 后收到该单的未终态 `OnRtnOrder` 或 `QryOrder`（`o.raw` 变为非空），当场自动触发 `send_cancel`。
    - **瞬态重试与单次发送铁律**：放开 `settled == true` 订单的 `cancel_retry` 定时器（处理重连瞬间 `-2/-3` 流控且不二次 `settle` 唤醒协程）；一旦 `rc > 0` 立即锁死 `cancel_sent = true`，全生命周期至多成功发送 1 次撤单；外部手动 `S.cancel` 在断线期失败仍同步返回错误交调用方决策，不隐式置 `cancel_wanted`。
+
+### #5 认证与账户边界对齐、账户路径环境变量与 4040 握手快速诊断（已定稿）
+
+1. **穿透式监管字段与主流框架/SDK 反汇编结论**：
+   - 对照 `vnpy_ctp`、`WonderTrader` 主干源码与 `thosttraderapi_se`（`ReqAuthenticate` / `ReqUserLogin`）反汇编核实：CTP 6.3.15 看穿式监管上线后，终端鉴权唯一主键为 `AppID + AuthCode`，直连模式（`AppType == '1'`）下 SDK 在 `ReqUserLogin` 内部自动打包上报硬件采集信息；`ReqUserLogin` 中的 `TradingDay`、`InterfaceProductInfo`、`ProtocolInfo`、`ClientIPAddress` 均由 SDK 内部强制覆盖。
+   - `UserProductInfo` 属前穿透式时代遗留的 10 字节会话标签，刻意不暴露配置并保持 `memset` 默认 `""`（最大公约数，避免非空字符串在登记为空的白名单柜台引发校验失败）。
+   - Linux 专属的 `ctp_stdio` 运行时 ELF 打补丁已在 `2dfaae8` 移除，SDK 执行 `lshw / dmidecode` 的原始诊断不再被静默吞入 `/dev/null`。
+2. **具体落地改动**：
+   - **`UserID` 长度对齐**：`ctp_md_t.user` 与 `ctp_trader_t.user` 统一对齐为官方 `TThostFtdcUserIDType`（`char[16]`，上限 15 字节），`Trader:request_struct` 填充 `defaults` 时按目标结构体字段容量守卫，既支持 13~15 字节操作员号登录，又不破坏常规 `<= 12` 字节账号的 `InvestorID` 默认填充。
+   - **`CTP_ACCOUNTS_FILE` 环境变量**：`ctp.accounts` 支持以环境变量 `CTP_ACCOUNTS_FILE` 覆盖默认的 `~/.ctp.luajit/accounts.lua` 路径，并校验返回值必须为 `table`。
+   - **`ErrorID = 4040` 快速失败与模式提示**：`ctp.templates.trader` 与 `ctp.templates.collector` 收到 `OnRspError(ErrorID = 4040)`（`API_FRONT_SHAKE_HAND_ERR`）时附加直白提示（实盘与 SimNow 使用默认 `server.production = true`，期货公司开户穿透式评测前置设 `false`，或检查 `server.provider`）；若发生在 `S.start()` 阶段则立即失败并 `stop`，不再干等 10 秒超时。

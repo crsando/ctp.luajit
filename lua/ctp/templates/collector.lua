@@ -227,8 +227,22 @@ function E.OnRspUnSubMarketData(rsp)
     end
 end
 
+local FRONT_HANDSHAKE_ERR = 4040
+local HANDSHAKE_HINT = " (check server.production: true for live/SimNow, false for eval fronts; or server.provider)"
+
 function E.OnRspError(rsp)
-    fail("error response: " .. (rsp_error(rsp) or "?"))
+    if status.state == "stopped" then return end
+    local err = rsp_error(rsp) or "?"
+    if rsp.rsp_info and rsp.rsp_info.ErrorID == FRONT_HANDSHAKE_ERR then
+        err = "handshake failed: " .. err .. HANDSHAKE_HINT
+        if pending_start then
+            finish_start(pending_start, nil, err)
+        else
+            fail(err)
+        end
+        return
+    end
+    fail("error response: " .. err)
 end
 
 function E.OnRtnDepthMarketData(rsp)

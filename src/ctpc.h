@@ -46,7 +46,7 @@ typedef struct {
     // tcp://xxx.xxx.xxx.xxx:xxxx
     char front_addr[128]; // FrontAddr
     char broker[11]; // BrokerID
-    char user[13]; // InvestorID
+    TThostFtdcUserIDType user; // UserID / InvestorID
 
     int state; // CTPC_MD_*
     bool production_mode; // true: production API (default), false: evaluation API (CTP 6.7.13+)
@@ -117,7 +117,7 @@ typedef struct _ctp_trader_t ctp_trader_t;
 typedef struct _ctp_trader_t {
     char front_addr[128]; // FrontAddr
     char broker[11]; // BrokerID
-    char user[13]; // InvestorID
+    TThostFtdcUserIDType user; // UserID / InvestorID
     char password[41]; // InvestorPassword
     TThostFtdcAppIDType app_id;
     TThostFtdcAuthCodeType auth_code;

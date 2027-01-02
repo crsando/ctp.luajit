@@ -121,6 +121,7 @@ for _, case in ipairs {
     { { CHAIN[1], CHAIN[2], { "OnRspUserLogin", 3 } }, "login failed: 3" },
     { { CHAIN[1], CHAIN[2], CHAIN[3], { "OnRspSettlementInfoConfirm", 1 } }, "settlement confirm failed: 1" },
     { { CHAIN[1], { "OnRspAuthenticate", -1 } }, "authenticate failed: -1" }, -- request not sent
+    { { CHAIN[1], { "OnRspError", 4040 } }, "handshake failed: 4040 msg (check server.production:" },
 } do
     local events, want = case[1], case[2]
     local _, results = spawn()
@@ -136,11 +137,11 @@ end
 do
     local co, results = spawn { timeout = 500 }
     t.eq(timers[#timers].ms, 500, "custom start timeout")
-    feed({ "OnFrontDisconnected", 0x1001 }, CHAIN[1], { "OnRspError", 4040 })
+    feed({ "OnFrontDisconnected", 0x1001 }, CHAIN[1], { "OnRspError", 7 })
     t.eq(coroutine.status(co), "suspended", "still waiting after a disconnect")
     timers[#timers]:fire()
     t.eq(select(2, results()), "timedout", "start timed out")
-    t.eq(S.status().last_error, "start failed: timedout, last error: 4040 msg", "cause of the timeout kept")
+    t.eq(S.status().last_error, "start failed: timedout, last error: 7 msg", "cause of the timeout kept")
     t.eq(take_calls(), "start; stop", "stopped after timeout")
     feed({ "OnRspSettlementInfoConfirm", 0, {} }, { "OnRspUserLogin", 3 }) -- stale: ignored
     t.eq(S.status().state, "stopped", "stale events after stop ignored")

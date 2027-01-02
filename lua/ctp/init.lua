@@ -549,7 +549,7 @@ function Trader:request_struct(name, fields)
     local p = struct_type(st)()
     local by_name = layout(st).by_name
     for k, v in pairs(self.defaults) do
-        if by_name[k] then fill(p, st, { [k] = v }) end
+        if by_name[k] and #v < by_name[k][3] then fill(p, st, { [k] = v }) end
     end
     if fields then fill(p, st, fields) end
     return p
