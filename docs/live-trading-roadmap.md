@@ -40,12 +40,12 @@
 |---|---|---|---|---|
 | **#1** | **P0** | 查询队列双层流控（`-2/-3` 与 `ErrorID 90`）、单调队头超时与重连报单锁解耦 | `lua/ctp/templates/trader.lua`、`lua/ctp/order_book.lua`、`src/macros.h` | ✅ 已定稿实施 |
 | **#2** | **P0** | 不订阅公有流、私有流固定 `THOST_TERT_RESUME` 与 `S.on_order` 终态幂等去重 | `src/ctpc.cpp`、`lua/ctp/templates/trader.lua` | ✅ 已定稿实施 |
-| **#3** | **P0** | 断线期间超时撤单耗尽重试导致的“幽灵在途挂单”重连自动补撤 | `lua/ctp/order_book.lua`、`lua/ctp/templates/trader.lua` | 待讨论 |
-| **#4** | **P0** | 多前置地址容灾注册（`front_addrs`）、行情假死主动重连与重订阅失败重试 | `src/ctpc.h`、`src/ctpc.cpp`、`lua/ctp/init.lua`、`lua/ctp/templates/collector.lua` | 待讨论 |
+| **#3** | **P0** | 断线期间超时撤单耗尽重试导致的“幽灵在途挂单”重连精准自动补撤 | `lua/ctp/order_book.lua`、`lua/ctp/templates/trader.lua` | ✅ 已定稿实施 |
 | **#5** | **P1** | 穿透式监管字段补全（`UserProductInfo` 等）、Linux 终端采集自检与生产/测评模式诊断提示 | `src/ctpc.h`、`src/CustomTradeSpi.cpp`、`lua/ctp/init.lua`、`lua/ctp/accounts.lua` | 待讨论 |
 | **#6** | **P1** | 回报侧代码自动生成（扩展 `tools/gen.lua` 自动生成私有流/会话流/查询全量 SPI 回调转发） | `tools/gen.lua`、`src/CustomTradeSpi.h/.cpp` | 待讨论 |
 | **#7** | **P1** | 核心行情清洗模块 `ctp.tick_rules` 提炼 + `order_book` 按合约报撤单/FAK 撤单事实计数器 | `lua/ctp/tick_rules.lua`、`lua/ctp/templates/collector.lua`、`lua/ctp/order_book.lua` | 待讨论 |
 | **#8** | **P2** | 热路径紧凑 FFI Tick / 原生 `.ybt` 盘中旁路录制器、`uv_async_t` 停机安全与 `S.place` 并发互斥锁 | `lua/ctp/init.lua`、`src/md.c`、`src/trader.c`、`lua/ctp/templates/trader.lua` | 待讨论 |
+| **#4** | **P0** | 多前置地址容灾注册（`front_addrs`）、行情假死主动重连与重订阅失败重试 | `src/ctpc.h`、`src/ctpc.cpp`、`lua/ctp/init.lua`、`lua/ctp/templates/collector.lua` | 暂缓（队尾待处理） |
 
 ### 各条目核心问题摘要
 
@@ -141,3 +141,14 @@
      - 订单未达终态（`o.terminal == false`）时，挂单确认、部分成交、撤单失败等状态更新正常触发 `S.on_order`；
      - 订单一旦进入终态（`o.terminal == true`），无论后续是柜台拒单双推（`OnRspOrderInsert` + `OnErrRtnOrderInsert`）、`OnRtnTrade` 先推满成交量触发终态（`emit_order_hook(o, "OnRtnTrade")`）后 `OnRtnOrder(AllTraded)` 晚到、晚到的撤单拒单回报、还是同日 `stop() + start()` 的重放，**终态 `S.on_order` 至多只触发 1 次**；
      - `S.query_order` / `S.query_trade` 调用 `hydrate_from_query` 时：若将此前已在簿的活跃未终态订单推进至终态，则补发 1 次终态 `S.on_order(o, "QryOrder"|"QryTrade")` 并标记 `terminal_emitted`；若为查询新建的当日历史终态订单，则静默标记 `terminal_emitted[o] = true`，使首次启动 `Seq = 0` 尚未播完的尾部历史重放包不再二次惊扰下游。
+
+### #3 断线期间超时撤单未送达的重连精准自动补撤（已定稿）
+
+1. **实盘分层职责与自闭合定位**：
+   - 实盘主策略推荐使用非阻塞 `S.submit(..., { tif = "IOC" })`（交易所撮合机原子撤回未成余量，物理杜绝断线留挂单）或不带 `timeout` 的 `S.submit` 配合上层重连 `QryOrder` 清场；此时 `order.cancel_wanted` 恒为 `false`，底层补撤完全静默不介入。
+   - 对使用了内置 `timeout` 的调用（如应急运维 `S.nuke` / `S.place` 或托管超时的 `S.trade / S.submit`），由 `order_book` + `trader` 在内部闭合“超时必撤”契约。
+2. **精准协同补撤机制（`cancel_wanted` + `o.raw ~= nil` 分流）**：
+   - 主超时 `fill` 定时器触发时显式置 `order.cancel_wanted = true`；断线超过 `cancel_timeout`（默认 3000ms）仍照常以 `"timedout"` 唤醒等待协程（`state = "cancel_timeout", settled = true`），防止协程挂死。
+   - **时机 A（`OnRspSettlementInfoConfirm` -> `book:on_ready()` 即刻补撤）**：连接进入 `ready` 时，对所有满足 `not o.terminal and o.cancel_wanted and not o.cancel_sent and o.raw ~= nil`（柜台已确认存在）的订单立即重置一轮瞬态重试预算并发出 `send_cancel`；由于 `RESUME` 增量流在 `OnRspUserLogin` 后早已先于 `SettlementConfirm` 到达，断线期已成交/已撤订单此时已是 `terminal = true`，零撤单配额浪费。
+   - **时机 B（`ready` 态下首条柜台存活证据兜底）**：若报单在断线前瞬间发出、当时尚未收到任何回报（`o.raw == nil`），`on_ready()` 不盲发撤单（若报文未达柜台则零 `ErrorID = 25` 报错）；一旦重连 `ready` 后收到该单的未终态 `OnRtnOrder` 或 `QryOrder`（`o.raw` 变为非空），当场自动触发 `send_cancel`。
+   - **瞬态重试与单次发送铁律**：放开 `settled == true` 订单的 `cancel_retry` 定时器（处理重连瞬间 `-2/-3` 流控且不二次 `settle` 唤醒协程）；一旦 `rc > 0` 立即锁死 `cancel_sent = true`，全生命周期至多成功发送 1 次撤单；外部手动 `S.cancel` 在断线期失败仍同步返回错误交调用方决策，不隐式置 `cancel_wanted`。

@@ -1036,4 +1036,116 @@ do
     t.eq(qerr, "query only", "query_only error")
 end
 
+-- 19. Zombie working order auto-cancel on reconnect (>3s disconnect exhausts cancel_timeout)
+do
+    local S, rec = load_trader()
+    timers = {}
+    local order_events = {}
+    S.on_order = function (o, kind)
+        order_events[#order_events + 1] = o.key .. ":" .. kind .. ":" .. o.state
+    end
+
+    -- 18a. Confirmed working order times out during long disconnect -> auto-canceled on ready at 0ms
+    local wait1, co1 = spawn(S.trade, {
+        symbol = "rb2601", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 1000, cancel_retry_ms = 500, max_cancel_retries = 2,
+    })
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_NoTradeQueueing }),
+    }
+    service.on_idle()
+
+    -- Disconnect before fill timeout, and stay offline past the entire cancel_timeout budget
+    rec.ready = false
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnFrontDisconnected", req_id = -1, is_last = true,
+        rsp_info = { ErrorID = 0x1001, ErrorMsg = "disconnect" },
+    }
+    service.on_idle()
+
+    timers[1]:fire() -- fill timeout (attempt 1 deferred) -> retry 500ms
+    timers[2]:fire() -- attempt 2 deferred -> grace 500ms
+    timers[3]:fire() -- grace expires -> wakes coroutine with "timedout"
+    local st1, o1 = wait1()
+    t.eq(st1, "timedout", "coroutine woken on time with timedout")
+    t.eq(coroutine.status(co1), "dead", "caller coroutine finished")
+    t.eq(o1.state, "cancel_timeout", "order enters cancel_timeout")
+    t.eq(o1.cancel_wanted, true, "cancel_wanted recorded")
+    t.eq(o1.cancel_sent, false, "no cancel sent while offline")
+    t.eq(#rec.cancels, 0, "zero wire cancels while offline")
+
+    -- Reconnect: OnRspSettlementInfoConfirm immediately sends the compensated cancel
+    rec.ready = true
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspUserLogin", req_id = 30, is_last = true,
+        field = { FrontID = 1, SessionID = 4, TradingDay = "20261102", UserID = "000001", MaxOrderRef = "0" },
+    }
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspSettlementInfoConfirm", req_id = 31, is_last = true }
+    service.on_idle()
+    t.eq(#rec.cancels, 1, "reconnect ready immediately sends compensated cancel")
+    t.eq(rec.cancels[1].key, "1:2:1", "compensated cancel targets stranded working order")
+    t.eq(o1.cancel_sent, true, "cancel_sent now true")
+    t.eq(o1.state, "canceling", "order state moved to canceling")
+
+    -- Exchange confirms cancel -> terminal S.on_order fires once without double-resuming dead coroutine
+    order_events = {}
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRtnOrder",
+        field = order_field(1, { OrderStatus = ctp.THOST_FTDC_OST_Canceled }),
+    }
+    service.on_idle()
+    t.eq(o1.state, "canceled", "stranded order cleanly reaches canceled")
+    t.eq(o1.terminal, true, "stranded order is now terminal")
+    t.eq(#order_events, 1, "terminal canceled hook emitted once")
+    t.eq(order_events[1], "1:2:1:OnRtnOrder:canceled", "canceled event payload")
+
+    -- 18b. Unconfirmed order (sent right before disconnect, raw == nil) does not blind-cancel on ready,
+    --      then auto-cancels as soon as S.query_order discovers it alive on the counter
+    timers = {}
+    local wait2 = spawn(S.trade, {
+        symbol = "rb2601", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 0,
+    })
+    rec.ready = false
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnFrontDisconnected", req_id = -1, is_last = true,
+        rsp_info = { ErrorID = 0x1001, ErrorMsg = "disconnect" },
+    }
+    service.on_idle()
+    timers[1]:fire()
+    local st2, o2 = wait2()
+    t.eq(st2, "timedout", "unconfirmed order timed out offline")
+    t.eq(o2.raw, nil, "o2 has no counter confirmation yet")
+
+    rec.ready = true
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspUserLogin", req_id = 32, is_last = true,
+        field = { FrontID = 1, SessionID = 5, TradingDay = "20261102", UserID = "000001", MaxOrderRef = "0" },
+    }
+    rec.inbox[#rec.inbox + 1] = { func_name = "OnRspSettlementInfoConfirm", req_id = 33, is_last = true }
+    service.on_idle()
+    t.eq(#rec.cancels, 1, "ready did NOT blind-cancel unconfirmed o2")
+
+    -- S.query_order reveals o2 actually made it to the exchange and is still queueing -> auto-cancels!
+    local qry_sent = false
+    S._trader.req = function (self, name)
+        t.eq(name, "QryOrder", "QryOrder sent")
+        qry_sent = true
+        return 801
+    end
+    local wait_q = spawn(S.query_order)
+    local deadline = uv.now() + 2000
+    while not qry_sent and uv.now() < deadline do uv.run("once"); uv.update_time() end
+    rec.inbox[#rec.inbox + 1] = {
+        func_name = "OnRspQryOrder", req_id = 801, is_last = true,
+        field = order_field(2, { OrderStatus = ctp.THOST_FTDC_OST_NoTradeQueueing }),
+    }
+    service.on_idle()
+    wait_q()
+    t.eq(#rec.cancels, 2, "QryOrder discovering o2 alive triggers compensated cancel")
+    t.eq(rec.cancels[2].key, o2.key, "compensated cancel targets o2")
+    t.eq(o2.cancel_sent, true, "o2 cancel_sent locked true")
+end
+
 t.done()

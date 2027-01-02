@@ -532,6 +532,8 @@ function R.OnRspSettlementInfoConfirm(rsp)
         service.log.info("trader | settled")
     end
     set_state("ready")
+    book:on_ready()
+    run_actions()
     query:process()
     if pending_start then
         finish_start(pending_start, true)
@@ -543,6 +545,7 @@ function R.OnFrontDisconnected(rsp)
     status.last_error = err
     if pending_start then pending_start.last_error = err end
     apply_connect_lock("disconnected")
+    book:on_disconnect()
     -- 启动中的断线不算失败：CTP 会重连，直到 start 超时
     if status.state == "ready" then
         service.log.warn("trader | %s, waiting for CTP to reconnect", err)
@@ -575,6 +578,7 @@ function S.start(opts)
     status.reconnects = 0
     status.session = nil
     apply_connect_lock("awaiting unlock")
+    book:on_disconnect()
 
     local ok, err = trader:start()
     if not ok then

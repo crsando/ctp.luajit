@@ -147,10 +147,13 @@ lib/<CTP_VER>/                         CTP SDK
 - 状态机通过 `book:drain_actions()` 吐出纯数据动作（`set_timer` / `clear_timer` / `send_cancel` / `settle`），
   [`lua/ctp/templates/trader.lua`](lua/ctp/templates/trader.lua) 仅作为薄执行器将动作落地到
   libuv 定时器、`trader:order_cancel` 和订单自身的 `on_settle` 回调，`order:trade` 退化为薄 `await` 包装。
-- 两阶段超时与有限重试：主 `timeout` 到期进入 `canceling` 并发起撤单；撤单发送成功（`rc > 0`）后绝不重发，
+- 两阶段超时与有限重试：主 `timeout` 到期置 `cancel_wanted = true`、进入 `canceling` 并发起撤单；撤单发送成功（`rc > 0`）后置 `cancel_sent = true` 绝不重发，
   仅在 `cancel_timeout`（默认 3000ms，支持 `0` 立即返回）内等待终态回报；仅对同步/瞬态发送失败
   （`-1` 网络、`-2` 未处理过多、`-3` 频控或断线未就绪）在宽限期内按 `cancel_retry_ms`（默认 500ms）
   最多重试 `max_cancel_retries`（默认 3 次），超时后以 `"timedout"` 唤醒调用方，消除协程永久挂起风险。
+- 断线重连精准自动补撤：若断线超过 `cancel_timeout` 导致撤单从未送达（`cancel_wanted == true` 且 `cancel_sent == false`），
+  重连完成结算确认进入 `ready` 时由 `book:on_ready()` 对所有柜台已确认存在（`o.raw ~= nil`）且仍未终态的订单立即自动补撤（含 `-2/-3` 瞬态流控重试且不重复唤醒协程）；
+  断线瞬间发出尚未收到回报（`o.raw == nil`）的临界单不在 `ready` 盲撤，待后续收到未终态 `OnRtnOrder` 或 `QryOrder` 确认存活时当场补撤。
 
 ## 3. 已知问题与待处理清单
 

@@ -176,6 +176,19 @@ local function finish_cancel_timeout(self, order)
     return settle(self, order, "timedout")
 end
 
+-- Start or resume a fresh transient-retry cycle for a timeout-canceled order
+-- whose ReqOrderAction has never been accepted by the SDK yet.
+local function start_pending_cancel(self, order)
+    disarm_timer(self, order)
+    if order.state == "cancel_timeout" or order.state == "pending"
+        or order.state == "submitted" or order.state == "working" then
+        order.state = "canceling"
+    end
+    order.cancel_attempts = 1
+    order.cancel_inflight = true
+    emit(self, { type = "send_cancel", key = order.key, order = order })
+end
+
 local Book = {}
 Book.__index = Book
 
@@ -183,6 +196,7 @@ function M.new()
     return setmetatable({
         trading_day = nil,
         session = nil, -- { front_id, session_id }
+        ready = true, -- transport ready for ReqOrderAction (managed via on_ready/on_disconnect)
         orders = {}, -- key -> order
         by_sys = {}, -- sys_key -> key
         by_req = {}, -- insert req_id -> key
@@ -201,9 +215,29 @@ function Book:drain_actions()
     return actions
 end
 
+-- Mark transport disconnected/not-ready so late returns wait for on_ready()
+-- before emitting compensated cancel requests.
+function Book:on_disconnect()
+    self.ready = false
+end
+
+-- Mark transport ready (after OnRspSettlementInfoConfirm) and immediately
+-- compensate any counter-confirmed order whose timeout cancel never went out.
+function Book:on_ready()
+    self.ready = true
+    for _, order in pairs(self.orders) do
+        if not order.terminal and order.cancel_wanted
+            and not order.cancel_sent and not order.cancel_inflight
+            and order.raw ~= nil then
+            start_pending_cancel(self, order)
+        end
+    end
+end
+
 -- Settle every unsettled order (e.g. on service stop or trading-day rollover)
 -- without falsifying exchange terminal state.
 function Book:on_stop(reason)
+    self.ready = false
     reason = reason or "stopped"
     for _, order in pairs(self.orders) do
         if not order.settled then
@@ -297,6 +331,8 @@ function Book:create(meta)
         timer_phase = nil, -- nil | "fill" | "cancel_retry" | "cancel_grace"
         timer_ms = nil,
         cancel_remaining_ms = nil, -- non-nil once timeout-driven cancel phase starts
+        cancel_wanted = false, -- true once primary fill timeout has triggered
+        cancel_inflight = false, -- true while a send_cancel action awaits driver outcome
         cancel_sent = false,
         cancel_attempts = 0,
         on_settle = meta.on_settle,
@@ -350,6 +386,7 @@ function Book:on_cancel_sent(key, cancel_req_id)
     if cancel_req_id ~= nil and not order.terminal then
         self.pending_cancels[cancel_req_id] = key
     end
+    order.cancel_inflight = false
     order.cancel_sent = true
     if not order.terminal then
         if order.state == "pending" or order.state == "submitted"
@@ -373,8 +410,22 @@ end
 function Book:on_cancel_send_failed(key, reason, retryable, error_id)
     local order = self.orders[key]
     if not order then return nil end
+    order.cancel_inflight = false
     order.last_cancel_error = { error_id = error_id, reason = tostring(reason) }
-    if order.terminal or order.settled then return order end
+    if order.terminal then return order end
+
+    if order.settled then
+        -- Post-timeout reconnect compensation: retry transient errors (-2/-3)
+        -- up to max_cancel_retries without re-settling the caller.
+        if not order.cancel_wanted or order.cancel_sent then return order end
+        if retryable and self.ready and order.cancel_attempts < order.max_cancel_retries then
+            arm_timer(self, order, "cancel_retry", order.cancel_retry_ms)
+        else
+            order.state = "cancel_timeout"
+        end
+        return order
+    end
+
     if order.cancel_remaining_ms == nil then return order end
 
     local rem = order.cancel_remaining_ms
@@ -400,39 +451,55 @@ function Book:on_timer(key)
     order.timer_phase = nil
     order.timer_ms = nil
 
-    if order.terminal or order.settled or phase == nil then
+    if order.terminal or phase == nil then
         return order
     end
 
-    if phase == "fill" then
-        order.state = "canceling"
-        order.cancel_remaining_ms = order.cancel_timeout_ms
-        if order.cancel_sent then
-            -- Already canceled manually before fill timeout: do not double-cancel.
-            if order.cancel_remaining_ms <= 0 then
+        if order.settled then
+            if phase == "cancel_retry" and order.cancel_wanted and not order.cancel_sent then
+                if self.ready then
+                    order.cancel_attempts = order.cancel_attempts + 1
+                    order.cancel_inflight = true
+                    emit(self, { type = "send_cancel", key = order.key, order = order })
+                else
+                    order.state = "cancel_timeout"
+                end
+            end
+            return order
+        end
+
+        if phase == "fill" then
+            order.cancel_wanted = true
+            order.state = "canceling"
+            order.cancel_remaining_ms = order.cancel_timeout_ms
+            if order.cancel_sent then
+                -- Already canceled manually before fill timeout: do not double-cancel.
+                if order.cancel_remaining_ms <= 0 then
+                    finish_cancel_timeout(self, order)
+                else
+                    arm_timer(self, order, "cancel_grace", order.cancel_remaining_ms)
+                end
+            else
+                order.cancel_attempts = order.cancel_attempts + 1
+                order.cancel_inflight = true
+                emit(self, { type = "send_cancel", key = order.key, order = order })
+            end
+        elseif phase == "cancel_retry" then
+            local rem = (order.cancel_remaining_ms or 0) - elapsed
+            order.cancel_remaining_ms = rem > 0 and rem or 0
+            if order.cancel_sent then
+                if order.cancel_remaining_ms <= 0 then
+                    finish_cancel_timeout(self, order)
+                else
+                    arm_timer(self, order, "cancel_grace", order.cancel_remaining_ms)
+                end
+            elseif order.cancel_remaining_ms <= 0 then
                 finish_cancel_timeout(self, order)
             else
-                arm_timer(self, order, "cancel_grace", order.cancel_remaining_ms)
+                order.cancel_attempts = order.cancel_attempts + 1
+                order.cancel_inflight = true
+                emit(self, { type = "send_cancel", key = order.key, order = order })
             end
-        else
-            order.cancel_attempts = order.cancel_attempts + 1
-            emit(self, { type = "send_cancel", key = order.key, order = order })
-        end
-    elseif phase == "cancel_retry" then
-        local rem = (order.cancel_remaining_ms or 0) - elapsed
-        order.cancel_remaining_ms = rem > 0 and rem or 0
-        if order.cancel_sent then
-            if order.cancel_remaining_ms <= 0 then
-                finish_cancel_timeout(self, order)
-            else
-                arm_timer(self, order, "cancel_grace", order.cancel_remaining_ms)
-            end
-        elseif order.cancel_remaining_ms <= 0 then
-            finish_cancel_timeout(self, order)
-        else
-            order.cancel_attempts = order.cancel_attempts + 1
-            emit(self, { type = "send_cancel", key = order.key, order = order })
-        end
     elseif phase == "cancel_grace" then
         finish_cancel_timeout(self, order)
     end
@@ -501,6 +568,8 @@ function Book:on_rtn_order(field)
             timer_phase = nil,
             timer_ms = nil,
             cancel_remaining_ms = nil,
+            cancel_wanted = false,
+            cancel_inflight = false,
             cancel_sent = false,
             cancel_attempts = 0,
             on_settle = nil,
@@ -578,6 +647,12 @@ function Book:on_rtn_order(field)
         if order.state == "pending" then
             order.state = "submitted"
         end
+    end
+
+    if self.ready and not order.terminal and order.settled
+        and order.cancel_wanted and not order.cancel_sent
+        and not order.cancel_inflight and order.timer_phase == nil then
+        start_pending_cancel(self, order)
     end
 
     return order, became
@@ -751,6 +826,8 @@ function Book:hydrate_from_query(orders, trades)
                         timer_phase = nil,
                         timer_ms = nil,
                         cancel_remaining_ms = nil,
+                        cancel_wanted = false,
+                        cancel_inflight = false,
                         cancel_sent = false,
                         cancel_attempts = 0,
                         on_settle = nil,
@@ -837,6 +914,11 @@ function Book:hydrate_from_query(orders, trades)
                             order.state = new_state
                             if reason ~= nil and reason ~= "" then order.reason = reason end
                         end
+                    end
+                    if self.ready and not order.terminal and order.settled
+                        and order.cancel_wanted and not order.cancel_sent
+                        and not order.cancel_inflight and order.timer_phase == nil then
+                        start_pending_cancel(self, order)
                     end
                 end
                 stats.orders = stats.orders + 1

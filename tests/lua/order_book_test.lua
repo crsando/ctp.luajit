@@ -659,4 +659,143 @@ do
     t.eq(ha[2].result, "filled", "settle result is filled")
 end
 
+-- 19. Reconnect auto-cancel compensation for timeout orders stranded during >3s disconnect
+do
+    local b = new_book()
+
+    -- 19a. Confirmed working order (o.raw ~= nil) times out offline -> on_ready() compensates immediately
+    --      with transient (-3) retry support and single-send guarantee
+    local o1 = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000051",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 2,
+        timeout = 500, cancel_timeout = 1000, cancel_retry_ms = 500, max_cancel_retries = 2,
+    }
+    b:mark_submitted(o1.key, 51)
+    b:on_rtn_order {
+        FrontID = 1, SessionID = 100, OrderRef = "000000000051",
+        ExchangeID = "SHFE", OrderSysID = "  51", InstrumentID = "rb2601",
+        VolumeTotalOriginal = 2, VolumeTraded = 0, OrderStatus = string.byte("3"),
+    }
+    b:drain_actions()
+
+    b:on_disconnect()
+    b:on_timer(o1.key) -- fill timeout while disconnected
+    t.eq(o1.cancel_wanted, true, "fill timeout sets cancel_wanted")
+    b:drain_actions()
+    b:on_cancel_send_failed(o1.key, "disconnected", true) -- retry 500ms
+    b:drain_actions()
+    b:on_timer(o1.key) -- attempt 2
+    b:drain_actions()
+    b:on_cancel_send_failed(o1.key, "disconnected", true) -- grace 500ms
+    b:drain_actions()
+    b:on_timer(o1.key) -- grace expires -> cancel_timeout
+    local sa = b:drain_actions()
+    t.eq(sa[1] and sa[1].type, "settle", "settled as timedout while offline")
+    t.eq(o1.state, "cancel_timeout", "state is cancel_timeout")
+    t.eq(o1.cancel_sent, false, "cancel never reached SDK")
+
+    -- Reconnect ready: immediately emits send_cancel; transient -3 retries without re-settling
+    b:on_ready()
+    local ra = b:drain_actions()
+    t.eq(#ra, 1, "on_ready emits compensated send_cancel")
+    t.eq(ra[1].type, "send_cancel", "action is send_cancel")
+    t.eq(o1.state, "canceling", "moves back to canceling")
+
+    b:on_cancel_send_failed(o1.key, "rate limit", true, -3)
+    local rta = b:drain_actions()
+    t.eq(#rta, 1, "transient -3 on post-settle cancel arms retry")
+    t.eq(rta[1].type, "set_timer", "arms retry timer")
+    t.eq(rta[1].ms, 500, "retry timer 500ms")
+
+    -- Partial fill arriving during rate-limit backoff does NOT bypass the retry timer
+    b:on_rtn_order {
+        FrontID = 1, SessionID = 100, OrderRef = "000000000051",
+        ExchangeID = "SHFE", OrderSysID = "  51", InstrumentID = "rb2601",
+        VolumeTotalOriginal = 2, VolumeTraded = 1, OrderStatus = string.byte("1"),
+    }
+    t.eq(#b:drain_actions(), 0, "active retry timer not disturbed by partial fill")
+
+    b:on_timer(o1.key)
+    local rta2 = b:drain_actions()
+    t.eq(#rta2, 1, "retry timer emits send_cancel")
+    t.eq(rta2[1].type, "send_cancel", "second compensated attempt")
+    b:on_cancel_sent(o1.key, 510)
+    t.eq(o1.cancel_sent, true, "cancel_sent locked true")
+    t.eq(#b:drain_actions(), 0, "no extra timer or duplicate settle after post-timeout send")
+
+    -- Further reconnects or QryOrder hydrations never double-send cancel
+    b:on_disconnect()
+    b:on_ready()
+    b:hydrate_from_query({
+        {
+            FrontID = 1, SessionID = 100, OrderRef = "000000000051",
+            ExchangeID = "SHFE", OrderSysID = "  51", InstrumentID = "rb2601",
+            VolumeTotalOriginal = 2, VolumeTraded = 1, OrderStatus = string.byte("1"),
+        },
+    }, nil)
+    t.eq(#b:drain_actions(), 0, "cancel_sent=true prevents duplicate cancel across reconnect/hydrate")
+
+    -- 19b. Order filled during disconnect (RESUME pushes fill before on_ready) sends zero cancels
+    local o2 = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000052",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 0,
+    }
+    b:mark_submitted(o2.key, 52)
+    b:on_rtn_order {
+        FrontID = 1, SessionID = 100, OrderRef = "000000000052",
+        ExchangeID = "SHFE", OrderSysID = "  52", InstrumentID = "rb2601",
+        VolumeTotalOriginal = 1, VolumeTraded = 0, OrderStatus = string.byte("3"),
+    }
+    b:drain_actions()
+    b:on_disconnect()
+    b:on_timer(o2.key)
+    b:on_cancel_send_failed(o2.key, "disconnected", true)
+    b:drain_actions()
+    t.eq(o2.state, "cancel_timeout", "o2 timed out while offline")
+
+    -- RESUME delivers AllTraded after login, before on_ready()
+    b:on_rtn_order {
+        FrontID = 1, SessionID = 100, OrderRef = "000000000052",
+        ExchangeID = "SHFE", OrderSysID = "  52", InstrumentID = "rb2601",
+        VolumeTotalOriginal = 1, VolumeTraded = 1, OrderStatus = string.byte("0"),
+    }
+    b:on_ready()
+    t.eq(#b:drain_actions(), 0, "filled during disconnect: zero wasted cancel on ready")
+
+    -- 19c. Unconfirmed order (o.raw == nil) does NOT blind-cancel on ready; cancels once confirmed
+    local o3 = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000053",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 0,
+    }
+    local o4 = b:create {
+        front_id = 1, session_id = 100, order_ref = "000000000054",
+        symbol = "rb2601", direction = BUY, offset = "0", price = 3500, volume = 1,
+        timeout = 500, cancel_timeout = 0,
+    }
+    b:mark_submitted(o3.key, 53)
+    b:mark_submitted(o4.key, 54)
+    b:drain_actions()
+    b:on_disconnect()
+    b:on_timer(o3.key); b:on_cancel_send_failed(o3.key, "disconnected", true)
+    b:on_timer(o4.key); b:on_cancel_send_failed(o4.key, "disconnected", true)
+    b:drain_actions()
+
+    b:on_ready()
+    t.eq(#b:drain_actions(), 0, "unconfirmed orders (raw == nil) are not blind-canceled on ready")
+
+    -- o3 confirmed post-ready via OnRtnOrder -> compensated immediately; o4 stays lost -> stays quiet
+    b:on_rtn_order {
+        FrontID = 1, SessionID = 100, OrderRef = "000000000053",
+        ExchangeID = "SHFE", OrderSysID = "  53", InstrumentID = "rb2601",
+        VolumeTotalOriginal = 1, VolumeTraded = 0, OrderStatus = string.byte("3"),
+    }
+    local ca3 = b:drain_actions()
+    t.eq(#ca3, 1, "post-ready OnRtnOrder confirmation triggers pending cancel for o3")
+    t.eq(ca3[1].type, "send_cancel", "send_cancel for o3")
+    t.eq(ca3[1].key, o3.key, "target is o3")
+    t.eq(o4.cancel_sent, false, "truly lost order o4 never sent bogus cancel")
+end
+
 t.done()
